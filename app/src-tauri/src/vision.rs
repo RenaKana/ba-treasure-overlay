@@ -1204,6 +1204,9 @@ fn clustered_count(mut values: Vec<f64>) -> usize {
 }
 
 fn ice_present(frame: &RgbaImage, tile: Rect, references: &References, scale: f64) -> bool {
+    if references.ice.is_empty() {
+        return false;
+    }
     // Grid fitting and fractional cell widths can differ by a few source
     // pixels at the far right. Register locally instead of loosening texture
     // thresholds, and try the smallest shifts first.
