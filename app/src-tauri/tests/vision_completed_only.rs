@@ -172,3 +172,20 @@ fn completed_only_round_two_complete_is_18_cells_cold_and_cached() {
     let other_counts = recognizer.analyze_completed_snapshot(&frame, None, Some(27), [Some(99); 3]);
     assert_eq!(other_counts.cells, expected, "quantities never label cells");
 }
+
+#[test]
+fn reverting_an_empty_correction_restores_the_whole_item() {
+    let frame = fixture("full-watergun");
+    let mut r = Recognizer::new();
+    let read = |r: &mut Recognizer| {
+        r.analyze_completed_snapshot(&frame, None, Some(36), [Some(1), Some(5), Some(2)])
+    };
+    let before = read(&mut r);
+    assert_eq!(before.completed_objects.len(), 1);
+    r.correct(24, "empty").unwrap();
+    assert_eq!(read(&mut r).cells[24], "empty");
+    r.correct(24, "completed").unwrap();
+    let after = read(&mut r);
+    assert_eq!(after.cells, before.cells);
+    assert_eq!(after.completed_objects, before.completed_objects);
+}

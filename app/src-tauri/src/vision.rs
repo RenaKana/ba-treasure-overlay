@@ -145,7 +145,8 @@ impl Patch {
 struct References {
     hidden: Vec<Patch>,
     selected_cover: Patch,
-    ice: Vec<Patch>,
+    // Samples learned from manual corrections, with the cell each came from.
+    ice: Vec<(usize, Patch)>,
 }
 
 impl References {
@@ -624,9 +625,12 @@ impl Recognizer {
             pixels: self.last_pixels[index].clone(),
         });
         self.last_cells[index] = cell.to_owned();
-        if cell == "empty" {
-            if let Some(ref mut references) = self.references {
-                references.ice.push(self.last_pixels[index].clone());
+        if let Some(ref mut references) = self.references {
+            references.ice.retain(|(source, _)| *source != index);
+            if cell == "empty" {
+                references
+                    .ice
+                    .push((index, self.last_pixels[index].clone()));
             }
         }
         // An explicit correction also revokes inferred footprints, including
@@ -1214,7 +1218,7 @@ fn ice_present(frame: &RgbaImage, tile: Rect, references: &References, scale: f6
                 ..tile
             };
             let patch = Patch::read(frame, shifted);
-            for reference in &references.ice {
+            for (_, reference) in &references.ice {
                 if mean_rgb_difference(&patch, reference) >= 4.5 {
                     continue;
                 }
