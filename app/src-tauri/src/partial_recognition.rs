@@ -5,12 +5,12 @@ use super::{Analysis, COLS, ROWS};
 use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 
-#[cfg(feature = "partial-recognition")]
 #[path = "../examples/partial_recognition/competition.rs"]
 mod competition;
-#[cfg(feature = "partial-recognition")]
 #[path = "../examples/partial_recognition/constraints.rs"]
 mod constraints;
+#[path = "partial_contour.rs"]
+mod contour;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Placement {
@@ -42,19 +42,15 @@ impl Recognition {
 
 #[derive(Default)]
 pub struct Recognizer {
-    #[cfg(feature = "partial-recognition")]
     session: super::experiment::Session,
-    #[cfg(feature = "partial-recognition")]
     memo: Option<(InputKey, Recognition)>,
-    #[cfg(feature = "partial-recognition")]
     tracking: Option<TrackingLedger>,
-    #[cfg(all(feature = "partial-recognition", test))]
+    #[cfg(test)]
     cache_hits: u64,
-    #[cfg(all(feature = "partial-recognition", test))]
+    #[cfg(test)]
     matching_budget: Option<std::time::Duration>,
 }
 
-#[cfg(feature = "partial-recognition")]
 #[derive(PartialEq)]
 struct InputKey {
     dimensions: (u32, u32),
@@ -66,11 +62,15 @@ struct InputKey {
     finish: [bool; 3],
     card_fingerprints: [Option<String>; 3],
     reference_ready: [bool; 3],
-    pixels: (RgbaImage, [RgbaImage; 3]),
+    pixels: super::experiment::InputPixels,
+    contours: contour::Evidence,
 }
 
-#[cfg(feature = "partial-recognition")]
 struct TrackingLedger {
+    paired: std::collections::BTreeMap<usize, usize>,
+    bridges: Vec<super::experiment::FloorBridge>,
+    plateaus: std::collections::BTreeMap<usize, super::experiment::Plateau>,
+    patches: std::sync::Arc<[super::Patch]>,
     dimensions: (u32, u32),
     content: [u64; 4],
     board: [u64; 4],
@@ -82,14 +82,12 @@ struct TrackingLedger {
     placements: Vec<Placement>,
 }
 
-#[cfg(feature = "partial-recognition")]
 enum TrackingUpdate {
     Valid(Vec<Placement>),
     Pending(&'static str),
     Invalid,
 }
 
-#[cfg(feature = "partial-recognition")]
 impl Placement {
     fn cells(&self) -> impl Iterator<Item = usize> + '_ {
         (self.y..self.y + self.height)
@@ -97,10 +95,18 @@ impl Placement {
     }
 }
 
-#[cfg(feature = "partial-recognition")]
 impl TrackingLedger {
-    fn new(key: &InputKey, counts: [u32; 3], placements: Vec<Placement>) -> Self {
+    fn new(
+        key: &InputKey,
+        analysis: &Analysis,
+        counts: [u32; 3],
+        placements: Vec<Placement>,
+    ) -> Self {
         Self {
+            paired: key.contours.paired.clone(),
+            bridges: key.pixels.bridges.clone(),
+            plateaus: key.pixels.plateaus.clone(),
+            patches: analysis.patches.clone(),
             dimensions: key.dimensions,
             content: key.content,
             board: key.board,
@@ -113,10 +119,35 @@ impl TrackingLedger {
         }
     }
 
+    fn still_visible(&self, placement: &Placement, analysis: &Analysis, key: &InputKey) -> bool {
+        use super::PATCH_SIZE;
+        placement.cells().all(|cell| {
+            // A newly revealed part is allowed. Recheck the original anchors,
+            // excluding only the one sample shared with adjacent separators.
+            if !is_observation(&self.cells[cell]) {
+                return true;
+            }
+            // The source can close a gap without changing any 32px sample.
+            if self.plateaus.get(&cell) != key.pixels.plateaus.get(&cell) {
+                return false;
+            }
+            let (Some(before), Some(now)) = (self.patches.get(cell), analysis.patches.get(cell))
+            else {
+                return false;
+            };
+            (1..PATCH_SIZE - 1).all(|y| {
+                let row = y * PATCH_SIZE + 1..(y + 1) * PATCH_SIZE - 1;
+                before.rgb[row.clone()] == now.rgb[row]
+            })
+        })
+    }
+
     fn reconcile(&self, key: &InputKey, counts: [u32; 3]) -> TrackingUpdate {
         if self.dimensions != key.dimensions
             || self.content != key.content
             || self.board != key.board
+            || self.paired.iter().any(|(anchor, peer)| key.contours.paired.get(anchor) != Some(peer))
+            || (!self.paired.is_empty() && self.bridges != key.pixels.bridges)
         {
             return TrackingUpdate::Invalid;
         }
@@ -157,6 +188,11 @@ impl TrackingLedger {
                 key.cells[cell] == "empty"
                     || item_restriction(&key.cells[cell])
                         .is_some_and(|item| item != placement.item_index)
+                    || key.contours.aligned.get(&cell).is_some_and(|g| {
+                        g.item_index != placement.item_index
+                            || (g.x as usize, g.y as usize) != (placement.x, placement.y)
+                            || (g.w as usize, g.h as usize) != (placement.width, placement.height)
+                    })
                     || (is_observation(&self.cells[cell]) && key.cells[cell] == "unknown")
             }) {
                 return TrackingUpdate::Invalid;
@@ -187,34 +223,27 @@ impl Recognizer {
         *self = Self::default();
     }
 
-    /// Explicit corrections invalidate conclusions, but retain this round's
-    /// artwork references, including references currently covered by Finish.
+    #[cfg(test)]
     pub(crate) fn invalidate_confirmations(&mut self) {
         self.clear_memo();
-        #[cfg(feature = "partial-recognition")]
-        {
-            self.tracking = None;
-        }
+        self.tracking = None;
     }
 
-    #[cfg(all(feature = "partial-recognition", test))]
+    #[cfg(test)]
     pub(crate) fn set_test_matching_budget(&mut self, budget: std::time::Duration) {
         self.matching_budget = Some(budget);
     }
 
     fn clear_memo(&mut self) {
-        #[cfg(feature = "partial-recognition")]
-        {
-            self.memo = None;
-        }
+        self.memo = None;
     }
 
-    #[cfg(all(feature = "partial-recognition", test))]
+    #[cfg(test)]
     pub(crate) fn cache_hits(&self) -> u64 {
         self.cache_hits
     }
 
-    #[cfg(all(feature = "partial-recognition", test))]
+    #[cfg(test)]
     pub(crate) fn with_test_matching_budget(budget: std::time::Duration) -> Self {
         Self {
             matching_budget: Some(budget),
@@ -229,7 +258,7 @@ impl Recognizer {
         content: Option<[f64; 4]>,
         counts: [Option<u32>; 3],
     ) -> Recognition {
-        let Some(content) = content.filter(|rect| super::content_rect(frame, *rect).is_some())
+        let Some(content) = content.filter(|rect| super::card_rect(frame, *rect).is_some())
         else {
             self.clear_memo();
             return Recognition::pending("局部识别缺少有效的游戏画面范围");
@@ -239,24 +268,12 @@ impl Recognizer {
             self.clear_memo();
             return Recognition::pending("当前棋盘观察无效，局部识别等待画面稳定");
         }
+        if analysis.obstructed != 0 {
+            self.clear_memo();
+            return Recognition::pending("格内出现细线遮挡，等待画面恢复或校正该格");
+        }
 
-        #[cfg(feature = "partial-recognition")]
-        {
-            self.resolve_enabled(frame, analysis, content, counts)
-        }
-        #[cfg(not(feature = "partial-recognition"))]
-        {
-            let _ = (content, counts);
-            if analysis.cells.iter().any(|cell| is_observation(cell)) {
-                Recognition::pending("此构建未启用局部识别")
-            } else {
-                Recognition {
-                    placements: Vec::new(),
-                    complete: true,
-                    message: String::new(),
-                }
-            }
-        }
+        self.match_observations(frame, analysis, content, counts)
     }
 }
 
@@ -293,7 +310,6 @@ fn valid_analysis(analysis: &Analysis) -> bool {
         })
 }
 
-#[cfg(feature = "partial-recognition")]
 #[derive(Deserialize)]
 struct Config {
     matching: super::experiment::Config,
@@ -301,14 +317,12 @@ struct Config {
     scoring: Scoring,
 }
 
-#[cfg(feature = "partial-recognition")]
 #[derive(Deserialize)]
 struct Scoring {
     visible_foreground_max_error: f64,
     geometry_competition: competition::Config,
 }
 
-#[cfg(feature = "partial-recognition")]
 fn config() -> Result<&'static Config, &'static str> {
     static CONFIG: std::sync::OnceLock<Result<Config, String>> = std::sync::OnceLock::new();
     CONFIG
@@ -331,14 +345,11 @@ fn config() -> Result<&'static Config, &'static str> {
 
 // Technical execution budgets only. Exhausting either budget keeps recognition
 // pending and never truncates candidate/observation counts or the search grid.
-#[cfg(feature = "partial-recognition")]
 const MATCHING_BUDGET_MS: u64 = 8_000;
-#[cfg(feature = "partial-recognition")]
 const GLOBAL_BUDGET_MS: u64 = 3_000;
 
-#[cfg(feature = "partial-recognition")]
 impl Recognizer {
-    fn resolve_enabled(
+    fn match_observations(
         &mut self,
         frame: &RgbaImage,
         analysis: &Analysis,
@@ -353,7 +364,13 @@ impl Recognizer {
             }
         };
         let board = analysis.board.unwrap();
-        let Some(pixels) = super::experiment::live_input_pixels(frame, board, content) else {
+        let contours = contour::measure(frame, analysis, config);
+        let native_areas = contours.paired.iter().fold(0, |mask, (&anchor, &peer)| {
+            mask | (1 << anchor) | (1 << peer)
+        });
+        let Some(pixels) = super::experiment::live_input_pixels(
+            frame, analysis, content, native_areas, &config.matching,
+        ) else {
             self.clear_memo();
             return Recognition::pending("局部识别缺少有效的游戏画面范围");
         };
@@ -367,6 +384,7 @@ impl Recognizer {
             finish: analysis.finish,
             card_fingerprints: analysis.card_fingerprints.clone(),
             reference_ready: analysis.reference_ready,
+            contours,
             pixels,
         };
         if let Some((previous, recognition)) = &self.memo {
@@ -392,14 +410,14 @@ impl Recognizer {
             match ledger.reconcile(&key, current_counts) {
                 TrackingUpdate::Pending(message) => return Recognition::pending(message),
                 TrackingUpdate::Invalid => self.tracking = None,
-                TrackingUpdate::Valid(placements) => {
+                TrackingUpdate::Valid(mut placements) => {
+                    // Only rescore objects whose own visible evidence changed.
+                    // An occlusion may leave the HUD, shapes and labels intact.
+                    let original_count = placements.len();
+                    placements.retain(|p| ledger.still_visible(p, analysis, &key));
+                    let rechecking = placements.len() != original_count;
                     match tracked_feasibility(analysis, current_counts, &placements) {
                         constraints::Status::Feasible => {
-                            // Commit the genuine new observations, including any
-                            // newly exposed cells inside a previously confirmed item.
-                            self.tracking = (!placements.is_empty()).then(|| {
-                                TrackingLedger::new(&key, current_counts, placements.clone())
-                            });
                             let mut remaining = current_counts;
                             let mut unresolved = analysis.clone();
                             for placement in &placements {
@@ -416,6 +434,7 @@ impl Recognizer {
                                         content,
                                         remaining.map(Some),
                                         config,
+                                        &key,
                                     )
                                 } else {
                                     (
@@ -437,7 +456,14 @@ impl Recognizer {
                                         "局部图案已确认 {} 件物品占格",
                                         result.placements.len()
                                     );
-                                    self.remember_success(key, current_counts, &result);
+                                    self.remember_success(key, analysis, current_counts, &result);
+                                } else if !rechecking {
+                                    // An unrelated pending fragment can still accompany a
+                                    // genuine new reveal inside a previously known object.
+                                    // Never teach an obstruction as a confirmed anchor.
+                                    self.tracking = (!placements.is_empty()).then(|| {
+                                        TrackingLedger::new(&key, analysis, current_counts, placements)
+                                    });
                                 }
                                 return result;
                             }
@@ -451,10 +477,10 @@ impl Recognizer {
                 }
             }
         }
-        let (recognition, _) = self.match_frame(frame, analysis, content, counts, config);
+        let (recognition, _) = self.match_frame(frame, analysis, content, counts, config, &key);
         if recognition.complete {
             if let Some(counts) = current_counts {
-                self.remember_success(key, counts, &recognition);
+                self.remember_success(key, analysis, counts, &recognition);
             } else {
                 self.memo = Some((key, recognition.clone()));
             }
@@ -462,9 +488,15 @@ impl Recognizer {
         recognition
     }
 
-    fn remember_success(&mut self, key: InputKey, counts: [u32; 3], recognition: &Recognition) {
+    fn remember_success(
+        &mut self,
+        key: InputKey,
+        analysis: &Analysis,
+        counts: [u32; 3],
+        recognition: &Recognition,
+    ) {
         self.tracking = (!recognition.placements.is_empty())
-            .then(|| TrackingLedger::new(&key, counts, recognition.placements.clone()));
+            .then(|| TrackingLedger::new(&key, analysis, counts, recognition.placements.clone()));
         self.memo = Some((key, recognition.clone()));
     }
 
@@ -475,6 +507,7 @@ impl Recognizer {
         content: [f64; 4],
         counts: [Option<u32>; 3],
         config: &Config,
+        key: &InputKey,
     ) -> (Recognition, bool) {
         let mut matching_input = analysis.clone();
         for cell in &mut matching_input.cells {
@@ -487,13 +520,13 @@ impl Recognizer {
         let matching_budget = std::time::Duration::from_millis(MATCHING_BUDGET_MS);
         #[cfg(test)]
         let matching_budget = self.matching_budget.unwrap_or(matching_budget);
-        let matched = match self.session.run_live(
+        let matched = match self.session.run_prepared(
             frame,
             &matching_input,
             content,
-            "live",
             &config.matching,
-            Some(matching_budget),
+            matching_budget,
+            &key.pixels,
         ) {
             Ok(output) => output,
             Err(error) => {
@@ -504,12 +537,12 @@ impl Recognizer {
             }
         };
         let mut conflict = false;
-        let recognition = decide_matches_internal(analysis, &matched, counts, &mut conflict);
+        let recognition =
+            decide_matches_internal(analysis, &matched, counts, &key.contours, &mut conflict);
         (recognition, conflict)
     }
 }
 
-#[cfg(feature = "partial-recognition")]
 fn tracked_feasibility(
     analysis: &Analysis,
     counts: [u32; 3],
@@ -589,20 +622,25 @@ fn tracked_feasibility(
 
 /// Shared decision boundary for matched evidence. Keeping it separate allows
 /// the joint geometric contract to be exercised without repeating image search.
-#[cfg(feature = "partial-recognition")]
 pub(crate) fn decide_matches(
     analysis: &Analysis,
     matched: &super::experiment::Output,
     counts: [Option<u32>; 3],
 ) -> Recognition {
-    decide_matches_internal(analysis, matched, counts, &mut false)
+    decide_matches_internal(
+        analysis,
+        matched,
+        counts,
+        &contour::Evidence::default(),
+        &mut false,
+    )
 }
 
-#[cfg(feature = "partial-recognition")]
 fn decide_matches_internal(
     analysis: &Analysis,
     matched: &super::experiment::Output,
     counts: [Option<u32>; 3],
+    contours: &contour::Evidence,
     conflict: &mut bool,
 ) -> Recognition {
     let config = match config() {
@@ -643,13 +681,24 @@ fn decide_matches_internal(
     if !references_ready {
         return Recognition::pending("当前轮次的物品图案参考不足，局部占格暂不确认");
     }
-    if matched.observations.iter().any(|o| !o.sufficient_evidence) {
+    // An aliased 32px observation can lose a thin highlight. Require a full
+    // native area/texture check on BOTH fragments and the ordinary card
+    // score for the exact corroborated rectangle, never just a matching type.
+    if matched.observations.iter().any(|o| {
+        !o.sufficient_evidence
+            || (o.effective_foreground_pixels < config.matching.min_anchor_pixels as f64
+                && !matched.candidates.iter().any(|p| {
+                    p.anchor == o.anchor
+                        && contours.aligned.get(&o.anchor) == Some(&geometry(p))
+                        && foreground_score(p)
+                            .is_some_and(|s| s <= config.scoring.visible_foreground_max_error)
+                }))
+    }) {
         return Recognition::pending("局部图案像素证据不足，暂不确认物品占格");
     }
-    decide(analysis, matched, counts, config, conflict)
+    decide(analysis, matched, counts, config, contours, conflict)
 }
 
-#[cfg(feature = "partial-recognition")]
 fn geometry(pose: &super::experiment::Pose) -> constraints::Geometry {
     constraints::Geometry {
         item_index: pose.item_index,
@@ -660,7 +709,6 @@ fn geometry(pose: &super::experiment::Pose) -> constraints::Geometry {
     }
 }
 
-#[cfg(feature = "partial-recognition")]
 fn foreground_score(pose: &super::experiment::Pose) -> Option<f64> {
     let base = pose.visible_base_score()?;
     let foreground = pose.visible_evidence.as_ref()?.foreground_color_error?;
@@ -668,17 +716,17 @@ fn foreground_score(pose: &super::experiment::Pose) -> Option<f64> {
         .then(|| base.max(foreground))
 }
 
-#[cfg(feature = "partial-recognition")]
 fn decide(
     analysis: &Analysis,
     matched: &super::experiment::Output,
     counts: Vec<u32>,
     config: &Config,
+    contours: &contour::Evidence,
     conflict: &mut bool,
 ) -> Recognition {
     use std::{collections::BTreeSet, time::Instant};
 
-    let accepted: Vec<_> = matched
+    let mut accepted: Vec<_> = matched
         .candidates
         .iter()
         .map(|pose| {
@@ -692,6 +740,51 @@ fn decide(
             })
         })
         .collect();
+    // A rejected RGB score cannot win a score contest. Only when an anchor
+    // has no accepted RGB geometry can a uniquely measured board contour
+    // supply the missing evidence. Its type and footprint must already have
+    // passed the normal card-template search and bidirectional score. Only
+    // observed-foreground color can be replaced by independent outline evidence.
+    for (&anchor, &outline) in &contours.aligned {
+        if item_restriction(&analysis.cells[anchor]).is_some_and(|i| i != outline.item_index)
+            || matched
+                .candidates
+                .iter()
+                .zip(&accepted)
+                .any(|(pose, score)| pose.anchor == anchor && score.is_some())
+        {
+            continue;
+        }
+        if let Some((index, score)) = matched
+            .candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.anchor == anchor && geometry(p) == outline)
+            .filter(|(_, p)| {
+                p.visible_base_score()
+                    .is_some_and(|s| s <= config.scoring.visible_foreground_max_error)
+            })
+            .filter_map(|(i, p)| Some((i, foreground_score(p)?)))
+            .min_by(|(_, a), (_, b)| a.total_cmp(b))
+        {
+            // Just one geometry participates for this anchor. Preserve its
+            // actual RGB score; contour distances are not color-error units.
+            accepted[index] = Some(score);
+        }
+    }
+    // A measured contradiction removes an impossible section before score
+    // competition. Do this *after* fallback: eliminating the only admissible
+    // RGB match must not promote a rejected pose.
+    if !contours.incompatible.is_empty() {
+        for (pose, score) in matched.candidates.iter().zip(&mut accepted) {
+            if contours
+                .incompatible
+                .contains(&(pose.anchor, geometry(pose)))
+            {
+                *score = None;
+            }
+        }
+    }
     let input = constraints::ConstraintInput {
         width: COLS as u32,
         height: ROWS as u32,
@@ -730,6 +823,9 @@ fn decide(
     let mut solver_config = config.constraints.clone();
     solver_config.max_elapsed_ms = solver_config.max_elapsed_ms.min(GLOBAL_BUDGET_MS);
     let checked = constraints::check_candidates(&input, &solver_config);
+    if checked.status == constraints::Status::InsufficientEvidence {
+        return Recognition::pending("局部图案与卡片的匹配证据不足，暂不确认占格");
+    }
     if !checked.complete || checked.status != constraints::Status::Feasible {
         *conflict = checked.complete && checked.status == constraints::Status::Infeasible;
         return Recognition::pending("局部占格未通过完整的全局约束检查");
@@ -770,11 +866,17 @@ fn decide(
     solver_config.max_elapsed_ms = solver_config
         .max_elapsed_ms
         .saturating_sub(global_started.elapsed().as_millis().min(u64::MAX as u128) as u64);
-    let selected = competition::select(
+    let selected = competition::select_with_contours(
         &input,
         &observations,
         &config.scoring.geometry_competition,
         &solver_config,
+        |i| {
+            contours
+                .aligned
+                .get(&matched.observations[i].anchor)
+                .copied()
+        },
     );
     if selected
         .constraints
@@ -784,17 +886,52 @@ fn decide(
         return Recognition::pending("局部候选的联合检查未完成，暂不确认物品占格");
     }
     let mut resolved = BTreeSet::new();
-    for (observation, report) in observations.iter().zip(&selected.observations) {
+    for (i, (observation, report)) in observations.iter().zip(&selected.observations).enumerate() {
         let geometries: BTreeSet<_> = observation
             .candidates
             .iter()
             .filter(|candidate| report.retained_indices.contains(&candidate.index))
             .map(|candidate| candidate.geometry)
             .collect();
+        let anchor = matched.observations[i].anchor;
+        // Different sections of one strip may survive the angular search.
+        // If its type is unique but the measured taper is inconclusive,
+        // report the missing direction even when several origins remain.
+        if geometries.first().is_some_and(|first| {
+            contours.undirected.contains(&(anchor, first.item_index))
+                && geometries.iter().all(|g| g.item_index == first.item_index)
+        }) {
+            return Recognition::pending("细长物品的方向证据不足，暂不确认占格");
+        }
         if geometries.len() != 1 {
             return Recognition::pending("局部图案仍有类型或占格歧义，暂不确认");
         }
-        resolved.extend(geometries);
+        let chosen = *geometries.first().unwrap();
+        if let Some(outline) = contours.aligned.get(&anchor) {
+            // A thin fragment can change color rank with raster phase even
+            // though its taper identifies a different section. Never override
+            // the RGB band with an out-of-band pose, or publish its opposite.
+            if *outline != chosen {
+                return Recognition::pending("局部图案与同盘轮廓冲突，暂不确认占格");
+            }
+        } else if let Some(cutoff) = report.cutoff {
+            let limit = config.scoring.visible_foreground_max_error;
+            // The absolute gate must not manufacture a unique location by
+            // cutting through a near tie (e.g. 36 vs 39 at a limit of 38).
+            // A rejected pose can only veto, never enter the solver. Exclude
+            // geometries already considered by the full feasibility check.
+            if cutoff > limit
+                && matched.candidates.iter().any(|pose| {
+                    pose.anchor == anchor
+                        && pose.item_index == chosen.item_index
+                        && foreground_score(pose).is_some_and(|s| s > limit && s <= cutoff)
+                        && !input.observations[i].candidates.contains(&geometry(pose))
+                })
+            {
+                return Recognition::pending("局部图案在识别边界有相近占格，暂不确认");
+            }
+        }
+        resolved.insert(chosen);
     }
     // Several revealed cells of the same item consume one inventory entry.
     let mut masks = Vec::new();

@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 const CELL_COUNT: usize = GameState::WIDTH * GameState::HEIGHT;
 const SAMPLE_LIMIT: u64 = 100_000;
 
-// serde-wasm-bindgen's struct path only visits declared fields. Visiting the
-// actual map first makes deny_unknown_fields effective for every nested input.
+// Require named fields at every level: reject both positional sequences
+// and unknown keys, including inside candidate placements.
 macro_rules! strict_input_struct {
     ($(#[$attr:meta])* pub struct $name:ident {
         $($(#[$field_attr:meta])* pub $field:ident: $ty:ty,)*
@@ -122,7 +122,7 @@ impl SnapshotResult {
     }
 }
 
-/// Native counterpart of `solve_snapshot` for deterministic validation fixtures.
+/// Compute placement probabilities from the remaining inventory and observations.
 pub fn solve_snapshot_native(input: SnapshotInput) -> SnapshotResult {
     match solve_inner(input, SAMPLE_LIMIT, true) {
         Ok(result) => result,

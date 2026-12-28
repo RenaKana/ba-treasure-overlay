@@ -188,10 +188,9 @@ fn white_fragment() -> RgbaImage {
 }
 
 #[test]
-fn white_object_fragments_are_uncertain_and_corrections_bind_to_pixels() {
+fn white_object_fragments_remain_uncertain_across_repeated_and_reset_reads() {
     let frame = white_fragment();
     let mut recognizer = Recognizer::new();
-    assert!(recognizer.correct(15, "item0").is_err());
     let observed = recognizer.analyze(&frame, None, Some(44));
     assert!(observed.present, "{}", observed.message);
     assert_eq!(observed.cells[15], "uncertain");
@@ -203,24 +202,14 @@ fn white_object_fragments_are_uncertain_and_corrections_bind_to_pixels() {
             .count(),
         0
     );
-    assert!(recognizer.correct(0, "empty").is_err());
-    assert!(recognizer.correct(45, "empty").is_err());
-    assert!(recognizer.correct(15, "invalid").is_err());
-    recognizer.correct(15, "item0").unwrap();
-    assert_eq!(
-        recognizer.analyze(&frame, None, Some(44)).cells[15],
-        "item0"
-    );
+    assert_eq!(recognizer.analyze(&frame, None, Some(44)).cells, observed.cells);
     let changed = recognizer.analyze(&opened(), None, Some(44));
     assert_eq!(changed.cells[15], "empty");
-    recognizer.analyze(&frame, None, Some(44));
-    recognizer.correct(15, "item0").unwrap();
     recognizer.reset();
     assert_eq!(
         recognizer.analyze(&frame, None, Some(44)).cells[15],
         "uncertain"
     );
-    recognizer.correct(15, "item1").unwrap();
     assert!(recognizer.analyze(&initial(), None, Some(45)).present);
     assert_eq!(
         recognizer.analyze(&frame, None, Some(44)).cells[15],

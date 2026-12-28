@@ -1,0 +1,5 @@
+# CPU tools and OCR model source. build-desktop.ps1 stages the DirectML wheel separately.
+numpy>=2.2,<3
+opencv-python>=4.10,<6
+onnxruntime>=1.24,<2
+rapidocr-onnxruntime==1.4.4

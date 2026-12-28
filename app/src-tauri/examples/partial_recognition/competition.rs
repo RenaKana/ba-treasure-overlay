@@ -75,10 +75,39 @@ pub fn select(
     config: &Config,
     solver_config: &constraints::Config,
 ) -> Report {
+    select_with_contours(input, observations, config, solver_config, |_| None)
+}
+
+pub fn select_with_contours(
+    input: &constraints::ConstraintInput,
+    observations: &[Observation],
+    config: &Config,
+    solver_config: &constraints::Config,
+    contour: impl Fn(usize) -> Option<constraints::Geometry>,
+) -> Report {
     let invalid_config = config.validate().err();
     let mut reports: Vec<_> = observations
         .iter()
-        .map(|observation| assess(observation, config, invalid_config.as_deref()))
+        .enumerate()
+        .map(|(index, observation)| {
+            let mut report = assess(observation, config, invalid_config.as_deref());
+            // Only discriminate inside an ambiguous RGB score band. Neither
+            // an out-of-band candidate nor an uncorroborated shape can win.
+            if observation.eligible {
+                if let (Some(outline), Some(cutoff)) = (contour(index), report.cutoff) {
+                    let mut band = report.groups.iter().filter(|group| group.score <= cutoff);
+                    if band.clone().nth(1).is_some() {
+                        if let Some(group) = band.find(|g| g.geometry == outline) {
+                            report.retained_indices = group.indices.clone();
+                            report.proposed = true;
+                            report.reason =
+                                "same-board contour separates tied RGB geometries".into();
+                        }
+                    }
+                }
+            }
+            report
+        })
         .collect();
     if !reports.iter().any(|report| report.proposed) {
         return Report {
@@ -97,20 +126,12 @@ pub fn select(
         .iter()
         .zip(&reports)
         .map(|(observation, report)| {
-            let mut candidates: Vec<_> = if report.proposed {
-                report
-                    .groups
-                    .iter()
-                    .filter(|group| group.score <= report.cutoff.unwrap())
-                    .map(|group| group.geometry)
-                    .collect()
-            } else {
-                observation
-                    .candidates
-                    .iter()
-                    .map(|candidate| candidate.geometry)
-                    .collect()
-            };
+            let mut candidates: Vec<_> = observation
+                .candidates
+                .iter()
+                .filter(|c| report.retained_indices.binary_search(&c.index).is_ok())
+                .map(|c| c.geometry)
+                .collect();
             candidates.sort_unstable();
             candidates.dedup();
             constraints::Observation {
@@ -355,6 +376,48 @@ mod tests {
     }
 
     #[test]
+    fn contour_breaks_only_rgb_ties_and_requires_a_joint_witness() {
+        let (a, b) = (g(0, 0), g(0, 1));
+        let check = |scores: [f64; 2]| {
+            let observations = [observation("o", &[(0, a, scores[0]), (1, b, scores[1])])];
+            select_with_contours(
+                &board(&observations, [1, 0, 0]),
+                &observations,
+                &config(),
+                &solver_config(),
+                |_| Some(a),
+            )
+        };
+        // The stronger outline distinguishes an otherwise ambiguous RGB pair.
+        let tied = check([20., 18.]);
+        assert!(tied.applied);
+        assert_eq!(tied.observations[0].retained_indices, [0]);
+        // It cannot overturn a unique in-band RGB winner.
+        let strong = check([30., 18.]);
+        assert_eq!(strong.observations[0].retained_indices, [1]);
+        // Two different objects cannot occupy different cells of the same
+        // one-entry inventory. Independent contour proposals must roll back.
+        let observations = [
+            observation("x", &[(0, a, 20.), (1, b, 18.)]),
+            observation("y", &[(2, a, 19.), (3, b, 21.)]),
+        ];
+        let conflict = select_with_contours(
+            &board(&observations, [1, 0, 0]),
+            &observations,
+            &config(),
+            &solver_config(),
+            |i| Some([a, b][i]),
+        );
+        assert!(!conflict.applied);
+        assert_eq!(
+            conflict.constraints.unwrap().status,
+            constraints::Status::Infeasible
+        );
+        assert_eq!(conflict.observations[0].retained_indices, [0, 1]);
+        assert_eq!(conflict.observations[1].retained_indices, [2, 3]);
+    }
+
+    #[test]
     fn pruning_depends_only_on_error_difference_without_absolute_or_ratio_gate() {
         for (best, runner) in [(4.0, 12.0), (18.0, 30.0), (25.0, 37.0)] {
             let report = run(&[observation(
@@ -539,10 +602,7 @@ mod tests {
     #[test]
     fn config_has_no_implicit_values_and_rejects_invalid_tolerance() {
         assert!(serde_json::from_str::<Config>("{}").is_err());
-        assert!(serde_json::from_str::<Config>(
-            r#"{"error_tolerance":5,"extra":1}"#
-        )
-        .is_err());
+        assert!(serde_json::from_str::<Config>(r#"{"error_tolerance":5,"extra":1}"#).is_err());
         assert!(serde_json::from_str::<Config>(
             r#"{"max_best_error":20,"min_absolute_gap":10,"min_score_ratio":2}"#
         )

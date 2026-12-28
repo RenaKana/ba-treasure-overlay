@@ -192,20 +192,22 @@ fn margins_are_candidates_and_never_proof_of_a_game() {
     assert!(locate_content(&embedded(&occluded, 960, (1280, 800), (123, 97))).is_none());
 }
 #[test]
-fn a_same_size_content_move_discards_pixel_corrections_but_not_card_templates() {
+fn a_same_size_content_move_discards_cached_pixels_but_not_card_templates() {
     let source = game("full-watergun");
     let mut recognizer = Recognizer::new();
     let first = embedded(&source, 960, (1280, 800), (70, 90));
     let result = recognizer.analyze_completed_snapshot(&first, None, Some(36), [None; 3]);
     assert!(result.present, "{}", result.message);
     assert_eq!(result.cells[24], "completed");
-    recognizer.correct(24, "empty").unwrap();
-    let corrected = recognizer.analyze_completed_snapshot(&first, None, Some(36), [None; 3]);
-    assert_eq!(corrected.cells[24], "empty");
+    let repeated = recognizer.analyze_completed_snapshot(&first, None, Some(36), [None; 3]);
+    assert!(recognizer.reused_covers > 0);
+    assert_eq!(repeated.cells, result.cells);
     let moved = embedded(&source, 960, (1280, 800), (170, 150));
     let relocated = recognizer.analyze_completed_snapshot(&moved, None, Some(36), [None; 3]);
     assert!(relocated.present, "{}", relocated.message);
-    assert_eq!(relocated.cells[24], "completed");
+    assert_eq!(recognizer.reused_covers, 0);
+    assert_eq!(relocated.cells, result.cells);
+    assert_eq!(relocated.completed_objects, result.completed_objects);
     assert_eq!(relocated.card_fingerprints, result.card_fingerprints);
 }
 #[test]

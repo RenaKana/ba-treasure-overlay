@@ -5,7 +5,8 @@
 //! must still have a repeated, approximately rectangular cell frame; texture
 //! alone is insufficient evidence to learn an initial board.
 
-use super::{difference, Patch, CELL_COUNT, PATCH_SIZE};
+use super::{difference, Patch, Rect, CELL_COUNT, COLS, PATCH_SIZE};
+use std::sync::Arc;
 
 // All geometry is in the existing 32-pixel normalized patch. Searching each
 // outer third accommodates frames at different insets; the central half is
@@ -57,38 +58,132 @@ const MANUAL_COMPARE_END: usize = PATCH_SIZE - 2;
 const MANUAL_PHASE_OFFSETS: [f64; 9] = [0.0, -0.25, 0.25, -0.5, 0.5, -0.75, 0.75, -1.0, 1.0];
 const SAMPLING_AA_WEIGHTS: [f64; 3] = [0.2, 0.6, 0.2];
 
-#[derive(Default)]
+/// A partially opened board is not an opening seed. Only the covered
+/// positions confirmed by two independent relief reads can be compared,
+/// and only at the same physical raster. Never learn the complement.
+pub(super) struct PrintedRun {
+    size: (u32, u32),
+    board: Rect,
+    shapes: Vec<[u32; 2]>,
+    samples: Arc<[Patch]>,
+    mask: u64,
+    stable: bool,
+}
+
+impl PrintedRun {
+    pub(super) fn observe(
+        previous: Option<&Self>,
+        size: (u32, u32),
+        board: Rect,
+        shapes: &[[u32; 2]],
+        samples: &Arc<[Patch]>,
+        mask: u64,
+    ) -> Self {
+        let stable = previous.is_some_and(|old| {
+            old.size == size
+                && old.shapes == shapes
+                && old.mask == mask
+                && super::same_sample_rect(old.board, board)
+                && samples
+                    .iter()
+                    .zip(old.samples.iter())
+                    .enumerate()
+                    .all(|(i, (a, b))| mask & (1 << i) == 0 || a.rgb == b.rgb)
+        });
+        Self {
+            size,
+            board,
+            shapes: shapes.to_vec(),
+            samples: samples.clone(),
+            mask,
+            stable,
+        }
+    }
+
+    /// A reveal can move the fitted grid by a fraction of a pixel. Validate
+    /// its geometry again and sample at the original phase. Check every
+    /// interior pixel for equality; only the shared separator ring is omitted.
+    pub(super) fn aligned(
+        &self,
+        size: (u32, u32),
+        measured: Rect,
+        shapes: &[[u32; 2]],
+    ) -> Option<Rect> {
+        (self.stable
+            && self.size == size
+            && self.shapes == shapes
+            && super::same_sample_rect(self.board, measured))
+        .then_some(self.board)
+    }
+
+    pub(super) fn matches(&self, i: usize, patch: &Patch) -> bool {
+        self.mask & (1 << i) != 0
+            && (1..PATCH_SIZE - 1).all(|y| {
+                let row = y * PATCH_SIZE + 1..(y + 1) * PATCH_SIZE - 1;
+                patch.rgb[row.clone()] == self.samples[i].rgb[row]
+            })
+    }
+
+    pub(super) fn retain(&mut self, current: u64) {
+        self.mask &= current;
+    }
+}
+
+#[derive(Clone, Default)]
 pub(super) struct InitialCovers {
     confirmed: Option<Vec<Patch>>,
     pending: Option<Vec<Patch>>,
+    shared_surface: bool,
 }
 
 impl InitialCovers {
+    // Used only inside the explicit resume candidate until the capture host
+    // confirms it against two independent live observations.
+    pub(super) fn from_opening(pixels: Vec<Patch>, shared_surface: bool) -> Self {
+        Self {
+            confirmed: Some(pixels),
+            pending: None,
+            shared_surface,
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn observe(&mut self, pixels: &[Patch], eligible: bool) -> bool {
+        self.observe_supported(pixels, eligible && plausible_initial_grid(pixels), false)
+    }
+
+    pub(super) fn observe_supported(
+        &mut self,
+        pixels: &[Patch],
+        eligible: bool,
+        shared_surface: bool,
+    ) -> bool {
         // Only a round reset may replace a confirmed reference. In particular,
         // a later counter reading of 45 does not reteach a changed board.
         if self.is_ready() {
             return true;
         }
-        if !eligible || !plausible_initial_grid(pixels) {
+        if !eligible {
             self.clear_pending();
             return false;
         }
-        let stable = self.pending.as_ref().is_some_and(|pending| {
-            pending.iter().zip(pixels).all(|(a, b)| {
-                let error = difference(a, b, COMPARE_BEGIN, COMPARE_END);
-                error.mean <= STABLE_MAX_MEAN
-                    && error.medium_fraction <= STABLE_MAX_MEDIUM
-                    && error.large_fraction == 0.0
-                    && novel_pixels_within(a, b, STABLE_MAX_NOVEL_PIXEL)
-                    && novel_pixels_within(b, a, STABLE_MAX_NOVEL_PIXEL)
-            })
-        });
+        let stable = self.shared_surface == shared_surface
+            && self.pending.as_ref().is_some_and(|pending| {
+                pending.iter().zip(pixels).all(|(a, b)| {
+                    let error = difference(a, b, COMPARE_BEGIN, COMPARE_END);
+                    error.mean <= STABLE_MAX_MEAN
+                        && error.medium_fraction <= STABLE_MAX_MEDIUM
+                        && error.large_fraction == 0.0
+                        && novel_pixels_within(a, b, STABLE_MAX_NOVEL_PIXEL)
+                        && novel_pixels_within(b, a, STABLE_MAX_NOVEL_PIXEL)
+                })
+            });
         if stable {
             self.confirmed = self.pending.take();
             true
         } else {
             self.pending = Some(pixels.to_vec());
+            self.shared_surface = shared_surface;
             false
         }
     }
@@ -97,7 +192,11 @@ impl InitialCovers {
         let Some(reference) = self.confirmed.as_ref().and_then(|p| p.get(index)) else {
             return false;
         };
-        reference_matches(reference, patch, true)
+        reference_matches(reference, patch, !self.shared_surface)
+    }
+
+    pub(super) fn uses_shared_surface(&self) -> bool {
+        self.shared_surface && self.is_ready()
     }
 
     pub(super) fn reset(&mut self) {
@@ -126,8 +225,7 @@ pub(super) fn reference_matches(reference: &Patch, patch: &Patch, require_edges:
     // Keep the original reference, pixel-error limits, and closed-frame gate;
     // unchanged geometry must retain the raw small-fragment sensitivity.
     if !novel_pixels_within(reference, patch, MATCH_MAX_NOVEL_PIXEL) {
-        let resized = require_edges
-            && matches!((reference.source_size, patch.source_size), (Some(old), Some(new)) if old != new);
+        let resized = matches!((reference.source_size, patch.source_size), (Some(old), Some(new)) if old != new);
         if !resized
             || !novel_pixels_within(reference, &sampling_patch(patch), MATCH_MAX_NOVEL_PIXEL)
         {
@@ -174,11 +272,20 @@ pub(super) fn manual_reference_matches(reference: &Patch, patch: &Patch) -> bool
     for dy in MANUAL_PHASE_OFFSETS {
         for dx in MANUAL_PHASE_OFFSETS {
             let predicted = registered_reference(&filtered, dx, dy);
-            let error = difference(&predicted, &observed, MANUAL_COMPARE_BEGIN, MANUAL_COMPARE_END);
+            let error = difference(
+                &predicted,
+                &observed,
+                MANUAL_COMPARE_BEGIN,
+                MANUAL_COMPARE_END,
+            );
             if error.mean <= MATCH_MAX_MEAN
                 && error.medium_fraction <= MATCH_MAX_MEDIUM
                 && error.large_fraction <= MATCH_MAX_LARGE
-                && manual_novel_pixels_within(&registered_reference(reference, dx, dy), &observed, 1)
+                && manual_novel_pixels_within(
+                    &registered_reference(reference, dx, dy),
+                    &observed,
+                    1,
+                )
             {
                 return true;
             }
@@ -274,6 +381,206 @@ pub(super) fn plausible_initial_grid(pixels: &[Patch]) -> bool {
         }
     }
     false
+}
+
+/// Some skins print one picture over the entire grid instead of framing
+/// each square. Infer the *repeated* interior relief independently of that
+/// picture: median signed horizontal/vertical contrasts in tile coordinates.
+/// Every square must contain that relief; seams around a flat/revealed tile
+/// alone are never evidence that it is closed.
+pub(super) fn shared_surface(pixels: &[Patch]) -> bool {
+    relief(pixels, 0, 0).is_some_and(|r| r.mask.count_ones() as usize == CELL_COUNT)
+}
+
+/// Alternating patterns need not share a single bevel. Each appearance
+/// must recur across the majority of rows, with texture on the *inside*
+/// of the tile. Flat panels, a single repeating wash and isolated objects
+/// are not opening references. The host still checks 45 and two frames.
+pub(super) fn repeated_surface(pixels: &[Patch]) -> bool {
+    if pixels.len() != CELL_COUNT { return false; }
+    let mut groups: Vec<(&Patch, u32)> = Vec::new();
+    let required = super::ROWS / 2 + 1;
+    for (i, p) in pixels.iter().enumerate() {
+        let mut lo = [u8::MAX; 3];
+        let mut hi = [0; 3];
+        for row in p.rgb.chunks_exact(PATCH_SIZE).skip(2).take(PATCH_SIZE-4) {
+            for q in &row[2..PATCH_SIZE-2] {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(q[k]);
+                    hi[k] = hi[k].max(q[k]);
+                }
+            }
+        }
+        if (0..3).all(|k| f64::from(hi[k]-lo[k]) < EDGE_MIN_CONTRAST) {
+            return false;
+        }
+        let row = 1u32 << (i / COLS);
+        if let Some((_, rows)) = groups.iter_mut().find(|(q,_)| {
+            p.average.iter().zip(q.average).all(|(a,b)| (a-b).abs() <= MATCH_MAX_MEAN)
+                && difference(q,p,2,PATCH_SIZE-2).mean <= MATCH_MAX_MEAN
+        }) {
+            *rows |= row;
+        } else {
+            groups.push((p, row));
+            if groups.len() > CELL_COUNT / required { return false; }
+        }
+    }
+    groups.len() > 1 && groups.iter().all(|(_, rows)| rows.count_ones() as usize >= required)
+}
+
+/// A cold start has no before-picture. Learn only a *common relief*, never
+/// the actual tile art. The median is meaningful only if a strict majority
+/// of all cells show that relief strongly, in both sign and magnitude.
+/// The returned mask is decided without access to the remaining counter.
+pub(super) fn mid_round_surface(pixels: &[Patch]) -> Option<u64> {
+    remaining_surface(pixels, 0)
+}
+
+// Only completed silhouettes matched against visible templates can be
+// excluded. Keep every other tile, including empty or ambiguous ones, in
+// the vote. Never choose the sample population using the HUD counter.
+pub(super) fn remaining_surface(pixels: &[Patch], completed: u64) -> Option<u64> {
+    let eligible = CELL_COUNT.checked_sub(completed.count_ones() as usize)?;
+    let first = relief(pixels, 0, completed)?;
+    if first.strong <= eligible / 2 || first.strong < COLS {
+        return None;
+    }
+    // An unrelated reveal can move the board median by one vote. A tie is
+    // not a cover: require strict majorities on BOTH interleaved lattices.
+    // They may verify a tied cell, never substitute an arbitrary new mask.
+    let mut tied = first.tied;
+    for phase in 1..RELIEF_STEP {
+        if tied == 0 {
+            break;
+        }
+        tied &= relief(pixels, phase, completed)
+            .filter(|r| r.strong > eligible / 2 && r.strong >= COLS)
+            .map_or(0, |r| r.mask);
+    }
+    let mask = first.mask | tied;
+    ((mask.count_ones() as usize) < CELL_COUNT).then_some(mask)
+}
+
+const RELIEF_STEP: usize = 3;
+
+struct Relief {
+    mask: u64,
+    strong: usize,
+    tied: u64,
+}
+
+fn relief(pixels: &[Patch], phase: usize, completed: u64) -> Option<Relief> {
+    if pixels.len() != CELL_COUNT {
+        return None;
+    }
+    let mut expected = 0;
+    let mut supported = [0; CELL_COUNT];
+    let mut similar = [0; CELL_COUNT];
+    for y in (4 + phase..PATCH_SIZE - 3).step_by(RELIEF_STEP) {
+        for x in (4 + phase..PATCH_SIZE - 3).step_by(RELIEF_STEP) {
+            for delta in [2, 2 * PATCH_SIZE] {
+                let center = y * PATCH_SIZE + x;
+                let differences: [i32; CELL_COUNT] = std::array::from_fn(|i| {
+                    let p = &pixels[i].rgb;
+                    (0..3)
+                        .map(|c| i32::from(p[center - delta][c]) - i32::from(p[center + delta][c]))
+                        .sum::<i32>()
+                        / 3
+                });
+                let mut sorted = differences;
+                let mut n = CELL_COUNT;
+                if completed != 0 {
+                    n = 0;
+                    for (i, &d) in differences.iter().enumerate() {
+                        if completed & (1 << i) == 0 {
+                            sorted[n] = d;
+                            n += 1;
+                        }
+                    }
+                    if n < COLS {
+                        return None;
+                    }
+                }
+                let median = *sorted[..n].select_nth_unstable(n / 2).1;
+                if median.abs() < 5 {
+                    continue;
+                }
+                expected += 1;
+                for (i, d) in differences.into_iter().enumerate() {
+                    let strength = d * median.signum();
+                    if strength * 5 >= 2 * median.abs() {
+                        supported[i] += 1;
+                        if strength * 2 <= 5 * median.abs() + 4 {
+                            similar[i] += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Require a pattern, not a single shared edge. Foreground decoration
+    // can cover part of the finish but a majority must retain its direction.
+    if expected < 12 {
+        return None;
+    }
+    let mut mask = 0;
+    let mut strong = 0u64;
+    let mut tied = 0u64;
+    for i in 0..CELL_COUNT {
+        if completed & (1 << i) != 0 {
+            continue;
+        }
+        if supported[i] * 2 > expected && similar[i] * 8 >= expected {
+            mask |= 1u64 << i;
+        } else if phase == 0 && supported[i] * 2 == expected && similar[i] * 8 >= expected {
+            tied |= 1u64 << i;
+        }
+        if supported[i] * 4 >= expected * 3 && similar[i] * 2 >= expected {
+            strong |= 1u64 << i;
+        }
+    }
+    let n = strong.count_ones() as usize;
+    if n > (CELL_COUNT - completed.count_ones() as usize) / 2 && (mask != strong || tied != 0) {
+        // Artwork can accidentally reproduce a bare majority of the shared
+        // gradients. A weak match also needs the color of a strong cover.
+        // Learn the range from the board itself, never from the HUD count.
+        let closest = |i: usize| {
+            (0..CELL_COUNT)
+                .filter(|&j| j != i && strong & (1 << j) != 0)
+                .map(|j| super::mean_rgb_difference(&pixels[i], &pixels[j]))
+                .fold(f64::INFINITY, f64::min)
+        };
+        let spread = (0..CELL_COUNT)
+            .filter(|&i| strong & (1 << i) != 0)
+            .map(closest)
+            .fold(0., f64::max);
+        for i in 0..CELL_COUNT {
+            if (mask & !strong) & (1 << i) != 0 && closest(i) > spread + 2. * MATCH_MAX_MEAN {
+                mask &= !(1 << i);
+            }
+            // A tie needs the actual strong-cover color range, without
+            // the resampling allowance used by ordinary majority matches.
+            if tied & (1 << i) != 0 && closest(i) > spread {
+                tied &= !(1 << i);
+            }
+        }
+    }
+    Some(Relief {
+        mask,
+        strong: n,
+        tied,
+    })
+}
+
+pub(super) fn has_inset_frame(patch: &Patch) -> bool {
+    // This test selects the historical bevel crop over a measured grid.
+    // A separator can itself fall just inside the nominal tile. Both taps
+    // of the edge probe (position ± 1) must be beyond that phase margin;
+    // otherwise printed seams can look like four independent inset edges.
+    const FIRST: usize = super::GRID_PHASE_MARGIN + 1;
+    edge_masks(patch)
+        .iter()
+        .all(|&side| (FIRST..PATCH_SIZE - FIRST).any(|p| side & (1 << p) != 0))
 }
 
 fn valid_patch(patch: &Patch) -> bool {
@@ -443,6 +750,24 @@ mod tests {
     use super::*;
     use image::{imageops, RgbaImage};
 
+    #[test]
+    fn weak_relief_needs_a_cover_color_but_not_identical_art() {
+        let stripe = |end: usize, offset: u8| {
+            let pixels = (0..PATCH_SIZE * PATCH_SIZE)
+                .map(|i| [offset + 3 * (i % PATCH_SIZE).min(end) as u8; 3])
+                .collect();
+            Patch::from_rgb(pixels)
+        };
+        let mut patches = vec![stripe(PATCH_SIZE, 35); CELL_COUNT];
+        // Both fragments share five of the nine sampled horizontal gradients.
+        patches[0] = stripe(18, 35);
+        assert!(shared_surface(&patches));
+        patches[CELL_COUNT - 1] = stripe(18, 115);
+        let mask = mid_round_surface(&patches).unwrap();
+        assert_eq!(mask, (1u64 << (CELL_COUNT - 1)) - 1);
+        assert!(!shared_surface(&patches));
+    }
+
     fn generated_grid() -> Vec<Patch> {
         (0..CELL_COUNT)
             .map(|index| {
@@ -560,8 +885,16 @@ mod tests {
         for channel in &mut changed.rgb[16 * PATCH_SIZE + 16] {
             *channel += 30;
         }
-        assert!(!novel_pixels_within(&reference, &changed, MATCH_MAX_NOVEL_PIXEL));
-        assert!(novel_pixels_within(&reference, &sampling_patch(&changed), MATCH_MAX_NOVEL_PIXEL));
+        assert!(!novel_pixels_within(
+            &reference,
+            &changed,
+            MATCH_MAX_NOVEL_PIXEL
+        ));
+        assert!(novel_pixels_within(
+            &reference,
+            &sampling_patch(&changed),
+            MATCH_MAX_NOVEL_PIXEL
+        ));
         assert!(!reference_matches(&reference, &changed, true));
     }
 

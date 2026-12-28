@@ -103,6 +103,17 @@ pub(super) struct Transformed {
 }
 impl Transformed {
     fn new(t: &CardTemplate, r: Rotation, c: &Candidate) -> Self {
+        Self::sample_tiles(t, r, c, None)
+    }
+
+    // Full transforms are cacheable across board positions. A direct pose
+    // instead needs only the observed tiles, once, for all four metrics.
+    pub(super) fn sample_tiles(
+        t: &CardTemplate,
+        r: Rotation,
+        c: &Candidate,
+        cells: Option<&[String]>,
+    ) -> Self {
         let (columns, rows) = (c.placement.width, c.placement.height);
         let (w, h) = (columns * MATCH_CELL, rows * MATCH_CELL);
         let scale = (w as f64 / r.w).min(h as f64 / r.h) * c.fill;
@@ -113,6 +124,14 @@ impl Transformed {
         let tiles = (0..rows)
             .flat_map(|row| {
                 (0..columns).map(move |column| {
+                    let board = (c.placement.y + row) * COLS + c.placement.x + column;
+                    if cells.is_some_and(|labels| labels[board] == "unknown") {
+                        return Tile {
+                            column,
+                            row,
+                            pixels: Box::default(),
+                        };
+                    }
                     let pixels = (0..MATCH_CELL)
                         .flat_map(|local_y| {
                             (0..MATCH_CELL).map(move |local_x| {
@@ -402,6 +421,32 @@ pub(super) fn push_pose(
     transformed: &Transformed,
     revision: u64,
 ) {
+    score_pose(
+        out,
+        image,
+        t,
+        c,
+        o,
+        item,
+        cells,
+        cfg,
+        transformed,
+        Some(revision),
+    );
+}
+
+pub(super) fn score_pose(
+    out: &mut Vec<Pose>,
+    image: &RgbaImage,
+    t: &CardTemplate,
+    c: &Candidate,
+    o: &Observation,
+    item: usize,
+    cells: &[String],
+    cfg: &Config,
+    transformed: &Transformed,
+    diagnostics: Option<u64>,
+) {
     if (!cfg.threshold_free_search && c.score > cfg.max_color_error)
         || c.counts[o.anchor] < cfg.min_anchor_pixels
     {
@@ -457,23 +502,23 @@ pub(super) fn push_pose(
                         bad += weight * f64::from(error > cfg.mismatch_error);
                         effective += weight;
                     }
-                    if reliable(observed, cfg) {
+                    if is_foreground(image, bx, by, observed, cfg) {
                         actual_n += weight;
                         if !pixel.mask || error > cfg.mismatch_error {
                             unexplained += weight;
                         }
                     }
                     if pixel.core {
-                        let right = transformed.at(x + 1, y);
-                        if right.core && (bx + 1) / MATCH_CELL == bx / MATCH_CELL {
+                        if local_x + 1 < MATCH_CELL && transformed.at(x + 1, y).core {
+                            let right = transformed.at(x + 1, y);
                             edge += (distance(rgb(image, bx + 1, by), observed)
                                 - distance(right.expected, pixel.expected))
                             .abs()
                                 * weight;
                             edge_n += weight;
                         }
-                        let down = transformed.at(x, y + 1);
-                        if down.core && (by + 1) / MATCH_CELL == by / MATCH_CELL {
+                        if local_y + 1 < MATCH_CELL && transformed.at(x, y + 1).core {
+                            let down = transformed.at(x, y + 1);
                             edge += (distance(rgb(image, bx, by + 1), observed)
                                 - distance(down.expected, pixel.expected))
                             .abs()
@@ -512,7 +557,7 @@ pub(super) fn push_pose(
         unexplained_foreground,
         scores,
         accepted: scores.map(|s| s <= cfg.max_color_error),
-        tile_template: Some(TileDiagnostic {
+        tile_template: diagnostics.map(|revision| TileDiagnostic {
             id: String::new(),
             image: String::new(),
             mask: String::new(),

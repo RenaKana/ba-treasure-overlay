@@ -1,5 +1,3 @@
-#![cfg(feature = "partial-recognition")]
-
 #[path = "../src/vision.rs"]
 mod vision;
 
@@ -902,7 +900,7 @@ fn tracking_external_fragment_pending_preserves_ledger_but_conflict_falls_back()
 }
 
 #[test]
-fn tracking_manual_uncertain_correction_explicitly_revokes_confirmation() {
+fn tracking_reset_releases_a_previously_confirmed_ring() {
     let first = fixture("pc-user-20261008-tracked-ring-31");
     let next = fixture("pc-user-20261008-tracked-ring-30");
     let counts = [Some(1), Some(4), Some(3)];
@@ -919,10 +917,12 @@ fn tracking_manual_uncertain_correction_explicitly_revokes_confirmation() {
             .resolve_partial(&next, &after, Some(content), counts)
             .complete
     );
-    recognizer.correct(31, "uncertain").unwrap();
-    let corrected = recognizer.resolve_partial(&next, &after, Some(content), counts);
+    recognizer.reset();
+    let (reread, content) = analyze(&mut recognizer, &next, 30, counts);
+    assert_eq!(reread.cells, after.cells);
+    let cold = recognizer.resolve_partial(&next, &reread, Some(content), counts);
     assert!(
-        !corrected.complete,
-        "an explicit uncertain correction must re-enter the current visual decision"
+        !cold.complete && cold.placements.is_empty(),
+        "a fresh reader must not reuse the previous ring confirmation"
     );
 }

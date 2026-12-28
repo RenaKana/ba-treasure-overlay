@@ -11,6 +11,7 @@ pub struct GeometryState {
     pub window: Option<WindowGeometry>,
     pub frame_size: Option<(u32, u32)>,
     pub content: Option<[f64; 4]>,
+    cards: Option<[f64; 4]>,
     frame_reads: u8,
     content_reads: u8,
 }
@@ -29,6 +30,7 @@ impl GeometryState {
         self.frame_size = None;
         self.frame_reads = 0;
         self.content = None;
+        self.cards = None;
         self.content_reads = 0;
     }
 
@@ -40,6 +42,7 @@ impl GeometryState {
         self.frame_size = Some((width, height));
         self.frame_reads = 1;
         self.content = None;
+        self.cards = None;
         self.content_reads = 0;
         true
     }
@@ -49,16 +52,28 @@ impl GeometryState {
     }
 
     pub fn observe_content(&mut self, content: Option<[f64; 4]>) -> bool {
-        // Ignore subpixel raster rounding, not motion of the game layout.
-        let same = match (self.content, content) {
+        self.observe_layout(content, content)
+    }
+
+    pub fn observe_layout(&mut self, content: Option<[f64;4]>, cards: Option<[f64;4]>) -> bool {
+        // Neither an old board crop nor an old tray crop may confirm a new layout.
+        let stable = |old: Option<[f64; 4]>, new: Option<[f64; 4]>| match (old, new) {
             (Some(a), Some(b)) => a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 1.0),
             (None, None) => true,
             _ => false,
         };
+        // Judge drift over the sampled tray, not an extrapolated far edge
+        // of its virtual canvas, which may be outside the window.
+        let visible = |v: [f64; 4]| {
+            let [x,y,w,h] = v;
+            [x+0.082*w, y+0.810*h, x+0.406*w, y+0.970*h]
+        };
+        let same = stable(self.content, content) && stable(self.cards.map(visible), cards.map(visible));
         if same {
             self.content_reads = self.content_reads.saturating_add(1);
         } else {
             self.content = content;
+            self.cards = cards;
             self.content_reads = 1;
         }
         !same
@@ -152,6 +167,24 @@ mod tests {
         g.observe_content(Some(rect));
         assert!(g.ready());
     }
+    #[test]
+    fn tray_motion_alone_requires_a_new_pair_of_observations() {
+        let mut g = GeometryState::default();
+        g.observe_frame(2560, 1600);
+        g.observe_frame(2560, 1600);
+        let board = Some([0., 80., 2560., 1440.]);
+        let tray = Some([0., 160., 2560., 1440.]);
+        g.observe_layout(board, board);
+        g.observe_layout(board, board);
+        assert!(g.ready());
+        assert!(g.observe_layout(board, tray));
+        assert!(!g.ready());
+        assert!(!g.observe_layout(board, tray));
+        assert!(g.ready());
+        assert!(g.observe_layout(None, None));
+        assert!(!g.ready());
+    }
+
     #[test]
     fn lifecycle_initial_start_and_unchanged_geometry_do_not_schedule_rebuilds() {
         let initial = window(1960, 1162);

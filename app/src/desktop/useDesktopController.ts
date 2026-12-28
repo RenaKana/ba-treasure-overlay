@@ -4,13 +4,14 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type {
   CaptureState,
   CaptureVersion,
-  CellState,
   CoverReferenceInfo,
   CoverSelection,
   ItemSpec,
   OverlayResult,
+  RecoveryAction,
   Rect,
   SolverResponse,
+  SolverResult,
   UpdateMode,
   WindowChoice,
 } from './contracts.ts';
@@ -20,7 +21,9 @@ import {
   chooseWindow,
   filterMask,
   isCurrentResult,
+  isReference,
   projectSolverSnapshot,
+  projectionKey,
   selectedProbabilities,
   shouldAcceptCapture,
   uniquePartialPlacements,
@@ -28,6 +31,7 @@ import {
   validSolverResult,
 } from './logic.ts';
 import { armSolverTimeout } from './solverTimeout.ts';
+import { editBoardKey } from './recovery.ts';
 
 const initialItems = (): ItemSpec[] =>
   Array.from({ length: 3 }, () => ({ width: 0, height: 0, remaining_count: -1 }));
@@ -37,9 +41,9 @@ const EMPHASIZE_BEST_STORAGE_KEY = 'ba-emphasize-best';
 
 function storedEmphasizeBest(): boolean {
   try {
-    return localStorage.getItem(EMPHASIZE_BEST_STORAGE_KEY) === 'true';
+    return localStorage.getItem(EMPHASIZE_BEST_STORAGE_KEY) !== 'false';
   } catch {
-    return false;
+    return true;
   }
 }
 
@@ -86,11 +90,16 @@ export function useDesktopController() {
   const captureRef = useRef<CaptureState | null>(null);
   const sessionRef = useRef<number | null>(null);
   const workerRef = useRef<Worker | null>(null);
+  // Reuse only a worker whose last reply was complete and validated.
+  // In-flight jobs keep the original cancellation and timeout paths.
+  const idleWorkerRef = useRef<Worker | null>(null);
+  const solvedRef = useRef<{ key: string; result: SolverResult } | null>(null);
   const manualJobRef = useRef<string | null>(null);
   const generationRef = useRef(0);
   const publishTokenRef = useRef(0);
   const publishQueueRef = useRef<Promise<void>>(Promise.resolve());
   const dirtyRef = useRef(false);
+  const itemDraftRef = useRef<ItemSpec[] | undefined>(undefined);
   const calibratingRef = useRef(false);
   const overlayVisibleRef = useRef(true);
   const emphasizeBestRef = useRef(emphasizeBest);
@@ -123,7 +132,8 @@ export function useDesktopController() {
     });
   }, [native]);
 
-  const invalidate = useCallback(() => {
+  const invalidate = useCallback((keepProjection = false, nativeOwnsDisplay = false) => {
+    if (!keepProjection) solvedRef.current = null;
     generationRef.current += 1;
     publishTokenRef.current += 1;
     workerRef.current?.terminate();
@@ -131,7 +141,7 @@ export function useDesktopController() {
     setResult(null);
     setSolverPhase('waiting');
     setSolverMessage('');
-    if (native) {
+    if (native && !nativeOwnsDisplay) {
       const token = publishTokenRef.current;
       publishQueueRef.current = publishQueueRef.current.catch(() => undefined).then(async () => {
         if (token !== publishTokenRef.current) return;
@@ -178,7 +188,11 @@ export function useDesktopController() {
         previous?.revision !== payload.revision ||
         calculationKey(previous) !== calculationKey(payload)
       ) {
-        invalidate();
+        // Rust already retired the stale solve. A second, unversioned
+        // clear here would also erase its display-only transition buffer.
+        invalidate(!newSession && !newRound && payload.update_mode === 'auto' &&
+          payload.board !== null && (payload.status === 'searching' || payload.status === 'ready'),
+          true);
       }
       if (barrierRef.current !== null && barrierRef.current !== stateToken(payload)) {
         barrierRef.current = null;
@@ -200,6 +214,8 @@ export function useDesktopController() {
     return () => {
       disposed = true;
       unlisten?.();
+      idleWorkerRef.current?.terminate();
+      idleWorkerRef.current = null;
       workerRef.current?.terminate();
       generationRef.current += 1;
       publishTokenRef.current += 1;
@@ -231,8 +247,8 @@ export function useDesktopController() {
       revision: response.revision,
       probabilities,
       cells: input.cells,
-      precision: response.precision,
-      message: response.precision === 'exact' ? '精确概率' : '估计概率',
+      precision: isReference(state) ? 'reference' : response.precision,
+      message: isReference(state) ? '参考概率' : response.precision === 'exact' ? '精确概率' : '估计概率',
       inferred_placements: uniquePartialPlacements(state),
       emphasize_best: emphasizeBestRef.current,
     };
@@ -270,6 +286,19 @@ export function useDesktopController() {
     const input = projectSolverSnapshot(state);
     if (input === null) return;
     const generation = ++generationRef.current;
+    const key = projectionKey(state, input);
+    const present = (response: SolverResponse) => {
+      setResult(response);
+      setSolverPhase('ready');
+      setSolverMessage(isReference(state) ? '参考概率' : response.precision === 'exact' ? '精确概率' : '估计概率');
+      publishResult(response);
+    };
+    if (key !== null && solvedRef.current?.key === key) {
+      const { session_id, round_epoch, revision } = state;
+      present({ ...solvedRef.current.result, session_id, round_epoch, revision });
+      return;
+    }
+    solvedRef.current = null;
     if (state.update_mode === 'manual') manualJobRef.current = jobKey;
     setSolverPhase('calculating');
     setSolverMessage('正在计算当前棋盘');
@@ -282,7 +311,8 @@ export function useDesktopController() {
     };
     let worker: Worker;
     try {
-      worker = new Worker(new URL('./solver.worker.ts', import.meta.url), { type: 'module' });
+      worker = idleWorkerRef.current ?? new Worker(new URL('./solver.worker.ts', import.meta.url), { type: 'module' });
+      idleWorkerRef.current = null;
     } catch (cause) {
       fail(errorMessage(cause));
       return;
@@ -309,16 +339,20 @@ export function useDesktopController() {
         barrierRef.current !== null
       ) return;
       cancelTimeout();
-      worker.terminate();
       workerRef.current = null;
       if (!validSolverResult(response)) {
+        worker.terminate();
         fail(solverErrorMessage(response.error) || '计算结果不完整，请检查棋盘和物品');
         return;
       }
-      setResult(response);
-      setSolverPhase('ready');
-      setSolverMessage(response.precision === 'exact' ? '精确概率' : '估计概率');
-      publishResult(response);
+      worker.onmessage = null;
+      worker.onerror = null;
+      idleWorkerRef.current = worker;
+      if (key !== null) {
+        const { probs, error, precision, total_patterns, samples, inferred_placements } = response;
+        solvedRef.current = { key, result: { probs, error, precision, total_patterns, samples, inferred_placements } };
+      }
+      present(response);
     };
     worker.onerror = (event) => {
       if (workerRef.current !== worker) return;
@@ -346,8 +380,10 @@ export function useDesktopController() {
     });
     return () => {
       cancelTimeout();
-      worker.terminate();
-      if (workerRef.current === worker) workerRef.current = null;
+      if (workerRef.current === worker) {
+        worker.terminate();
+        workerRef.current = null;
+      }
       generationRef.current += 1;
     };
   }, [native, jobKey, publishResult, reportSolverFailure]);
@@ -357,8 +393,8 @@ export function useDesktopController() {
     const snapshot = captureRef.current;
     let commandArgs = args;
     if (
-      command === 'confirm_items' || command === 'calibrate' || command === 'correct_cell' ||
-      command === 'set_update_mode' || command === 'refresh_capture'
+      command === 'confirm_items' || command === 'calibrate' ||
+      command === 'set_update_mode' || command === 'reset_round'
     ) {
       if (snapshot === null) {
         setError('尚无捕获画面，请连接后重试');
@@ -371,7 +407,6 @@ export function useDesktopController() {
         expectedRoundEpoch: snapshot.round_epoch,
       };
     }
-    if (command === 'refresh_capture' && snapshot?.refreshing) return false;
     barrierRef.current = stateToken(snapshot);
     setAwaitingChange(true);
     invalidate();
@@ -385,7 +420,7 @@ export function useDesktopController() {
       barrierRef.current = null;
       setAwaitingChange(false);
       const message = errorMessage(cause);
-      setError(command === 'calibrate' || command === 'correct_cell'
+      setError(command === 'calibrate'
         ? `操作未保存，请重试：${message}`
         : message);
       return false;
@@ -395,8 +430,8 @@ export function useDesktopController() {
     }
   }
 
-  async function startCapture() {
-    if (!native || selectedWindow === '' || busyRef.current !== '') return;
+  const connectToWindow = useCallback(async (hwnd: string, refreshOnConnect = false) => {
+    if (!native || hwnd === '' || busyRef.current !== '') return;
     invalidate();
     captureRef.current = null;
     manualJobRef.current = null;
@@ -415,7 +450,9 @@ export function useDesktopController() {
     setBusy('start_capture');
     setError('');
     try {
-      const session = await invoke<number>('start_capture', { hwnd: Number(selectedWindow) });
+      const session = await invoke<number>('start_capture', {
+        hwnd: Number(hwnd), ...(refreshOnConnect ? { refreshOnConnect: true } : {}),
+      });
       sessionRef.current = session;
       // Capture events may arrive while invoke is awaited.
       const arrived = captureRef.current as CaptureState | null;
@@ -431,11 +468,28 @@ export function useDesktopController() {
       busyRef.current = '';
       setBusy('');
     }
+  }, [native, invalidate]);
+
+  useEffect(() => {
+    if (!native || !listening) return;
+    let disposed = false;
+    void invoke<number | null>('take_launch_target').then((hwnd) => {
+      if (disposed || hwnd === null || sessionRef.current !== null || busyRef.current !== '') return;
+      setSelectedWindow(String(hwnd));
+      void connectToWindow(String(hwnd), true);
+    }).catch((cause) => { if (!disposed) setError(errorMessage(cause)); });
+    return () => { disposed = true; };
+  }, [native, listening, connectToWindow]);
+
+  function startCapture() {
+    return connectToWindow(selectedWindow);
   }
 
   async function stopCapture() {
     if (!native || busyRef.current !== '') return;
     invalidate();
+    idleWorkerRef.current?.terminate();
+    idleWorkerRef.current = null;
     busyRef.current = 'stop_capture';
     setBusy('stop_capture');
     try {
@@ -461,6 +515,7 @@ export function useDesktopController() {
   }
 
   function editItem(index: number, field: keyof ItemSpec, value: number) {
+    if (!dirtyRef.current) itemDraftRef.current = capture?.items;
     dirtyRef.current = true;
     setDirty(true);
     invalidate();
@@ -469,8 +524,21 @@ export function useDesktopController() {
     ));
   }
 
+  function cancelItems() {
+    const current = captureRef.current?.items;
+    setItems(current?.length === 3 ? current : initialItems());
+    dirtyRef.current = false;
+    // The draft cancelled the previous worker; restore this manual snapshot too.
+    manualJobRef.current = null;
+    setDirty(false);
+  }
+
   async function confirmItems() {
     if (!validItems(items)) return;
+    if (dirtyRef.current && JSON.stringify(itemDraftRef.current) !== JSON.stringify(captureRef.current?.items)) {
+      setError('物品参数已变化，请取消修改后重新校正');
+      return;
+    }
     dirtyRef.current = false;
     setDirty(false);
     if (!(await mutate('confirm_items', { items }))) {
@@ -492,9 +560,34 @@ export function useDesktopController() {
     await mutate('calibrate', { rect });
   }
 
-  async function correctCell(index: number, cell: CellState) {
-    if (captureRef.current?.cells[index] === cell) return;
-    await mutate('correct_cell', { index, cell });
+  async function recover(action: RecoveryAction | 'restart_model', expectedBoard?: string): Promise<boolean> {
+    if (!native || busyRef.current !== '') return false;
+    const restart = action === 'restart_model';
+    busyRef.current = restart ? action : action.kind;
+    setBusy(busyRef.current);
+    setError('');
+    try {
+      if (restart) await invoke('restart_model');
+      const snapshot = captureRef.current;
+      if (!snapshot) return restart;
+      if (expectedBoard !== undefined && editBoardKey(snapshot) !== expectedBoard) {
+        setError('棋盘已变化，请核对当前画面后重试');
+        return false;
+      }
+      // Only the accepted capture-state retires the solve. A rejected edit keeps
+      // the current manual result and leaves the draft available for correction.
+      await invoke('recovery_action', {
+        expectedSession: snapshot.session_id, expectedRevision: snapshot.revision,
+        expectedRoundEpoch: snapshot.round_epoch, action: restart ? { kind: 'retry' } : action,
+      });
+      return true;
+    } catch (cause) {
+      setError(errorMessage(cause));
+      return false;
+    } finally {
+      busyRef.current = '';
+      setBusy('');
+    }
   }
 
   async function changeCoverReference(command: 'begin_cover_selection' | 'save_cover_selection' | 'cancel_cover_selection' | 'clear_cover_reference', indices?: number[]) {
@@ -538,21 +631,22 @@ export function useDesktopController() {
     }
   }
 
-  async function resetRound() {
+  async function resetRound(expectedEpoch: number) {
+    if (captureRef.current?.round_epoch !== expectedEpoch ||
+      captureRef.current?.session_id !== capture?.session_id) {
+      setError('棋盘已变化，请核对当前画面后重试');
+      return false;
+    }
     dirtyRef.current = false;
     calibratingRef.current = false;
     setDirty(false);
     setCalibrating(false);
-    await mutate('reset_round');
+    return mutate('reset_round');
   }
 
   async function setUpdateMode(mode: UpdateMode) {
     if (captureRef.current?.update_mode === mode) return;
     await mutate('set_update_mode', { mode });
-  }
-
-  async function refreshCapture() {
-    await mutate('refresh_capture');
   }
 
   function toggleFilter(index: number) {
@@ -590,26 +684,26 @@ export function useDesktopController() {
     await publishQueueRef.current;
   }
 
-  const probabilities = result !== null && isCurrentResult(result, capture) &&
-    !dirty && !calibrating && coverSelection === null && !awaitingChange
+  const showBoard = !dirty && !calibrating && coverSelection === null && !awaitingChange;
+  const probabilities = showBoard && result !== null && isCurrentResult(result, capture)
     ? selectedProbabilities(result.probs, filterMask(filters))
     : null;
-  const projectedInput = !dirty && !calibrating && coverSelection === null && !awaitingChange && calculationKey(capture) !== null
+  const projectedInput = showBoard && calculationKey(capture) !== null
     ? projectSolverSnapshot(capture)
     : null;
-  const inferredPlacements = projectedInput !== null && capture !== null
+  const inferredPlacements = showBoard && capture !== null
     ? uniquePartialPlacements(capture)
     : [];
 
   return {
     native, listening, windows, selectedWindow, setSelectedWindow, refreshWindows,
     capture, capturing, items, dirty, editItem, confirmItems, calibrating,
-    toggleCalibration, calibrate, correctCell, resetRound, overlayVisible,
+    toggleCalibration, calibrate, resetRound, overlayVisible,
     toggleOverlay, filters, toggleFilter, busy, awaitingChange, error,
-    emphasizeBest, toggleEmphasizeBest,
+    emphasizeBest, toggleEmphasizeBest, recover, cancelItems,
     clearError: () => setError(''), solverPhase, solverMessage, result, probabilities, inferredPlacements,
     projectedCells: projectedInput?.cells ?? null,
-    startCapture, stopCapture, setUpdateMode, refreshCapture,
+    startCapture, stopCapture, setUpdateMode,
     setPaused: (paused: boolean) => mutate('set_paused', { paused }),
     coverReference, coverSelection,
     beginCoverSelection: () => changeCoverReference('begin_cover_selection'),

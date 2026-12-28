@@ -35,7 +35,7 @@ export function chooseWindow(choices: WindowChoice[], previous: string): string 
   return game === undefined ? '' : String(game.hwnd);
 }
 
-function itemFitsBoard(width: number, height: number): boolean {
+export function itemFitsBoard(width: number, height: number): boolean {
   return Number.isInteger(width) && width >= 1 &&
     Number.isInteger(height) && height >= 1 &&
     ((width <= BOARD_COLUMNS && height <= BOARD_ROWS) ||
@@ -61,6 +61,7 @@ export function validItems(items: ItemSpec[]): boolean {
 
 /** Multiple observed fragments may describe the same physical item. */
 export function uniquePartialPlacements(state: CaptureState): InferredPlacement[] {
+  if (state.status !== 'ready' && state.review) return state.review.input?.placements ?? state.review.placed;
   const placements = new Map<string, InferredPlacement>();
   for (const placement of state.partial_placements ?? []) {
     const { item_index, x, y, width, height } = placement;
@@ -76,6 +77,15 @@ export function projectSolverSnapshot(state: CaptureState | null): SolverInput |
     !state.cells.every((cell) => captureCells.has(cell)) || !validItems(state.items) ||
     (state.partial_placements !== undefined && !Array.isArray(state.partial_placements))) return null;
 
+  const excluded = state.recovery?.excluded_placements?.length
+    ? { excluded_placements: state.recovery.excluded_placements } : {};
+  if (isReference(state)) {
+    const input = state.review!.input!;
+    if (!validItems(input.items) || input.cells.length !== BOARD_SIZE ||
+      !input.cells.every(cell => knownCells.has(cell) ||
+        cell === 'item0' || cell === 'item1' || cell === 'item2')) return null;
+    return { cells: input.cells, items: input.items, candidate_constraints: state.candidate_constraints, ...excluded };
+  }
   const rawPlacements = state.partial_placements ?? [];
   if (!rawPlacements.every(validInferredPlacement)) return null;
   const cells = [...state.cells];
@@ -106,13 +116,17 @@ export function projectSolverSnapshot(state: CaptureState | null): SolverInput |
     item.remaining_count -= 1;
   }
   if (!cells.every((cell) => knownCells.has(cell))) return null;
-  return { items, cells: cells as ObservedCell[], candidate_constraints: [] };
+  return { items, cells: cells as ObservedCell[], candidate_constraints: [], ...excluded };
+}
+
+export function isReference(state: CaptureState): boolean {
+  return (state.status === 'uncertain' || state.status === 'waiting_item') && state.review?.input != null;
 }
 
 export function canCalculate(state: CaptureState | null): state is CaptureState {
   return (
     state !== null &&
-    state.status === 'ready' &&
+    (state.status === 'ready' || isReference(state)) &&
     // Native busy also covers solving after the ready snapshot was captured.
     state.confirmed &&
     state.board !== null &&
@@ -123,8 +137,21 @@ export function canCalculate(state: CaptureState | null): state is CaptureState 
 /** A repeated preview is not a new solver job. */
 export function calculationKey(state: CaptureState | null): string | null {
   return canCalculate(state)
-    ? `${state.session_id}:${state.round_epoch}:${state.revision}`
+    ? `${state.session_id}:${state.round_epoch}:${state.revision}${isReference(state) ? ':reference' : ''}`
     : null;
+}
+
+/** A newly revealed pixel inside an already located item can leave the entire
+ * solver problem unchanged. Never use the raw remaining counter as a proxy. */
+export function projectionKey(state: CaptureState, input: SolverInput): string | null {
+  if (state.update_mode !== 'auto' || state.status !== 'ready' || !state.confirmed ||
+    state.board === null || state.round === null || state.remaining === null ||
+    state.content_rect_px == null) return null;
+  return JSON.stringify([
+    state.session_id, state.round_epoch, state.round,
+    state.width, state.height, state.content_rect_px, state.board, state.items,
+    state.card_fingerprints, state.finish, state.partial_placements, input,
+  ]);
 }
 
 /** Manual mode consumes each refreshed snapshot once, including cancelled jobs. */
@@ -175,11 +202,15 @@ export function selectedProbabilities(
 export function bestCells(
   probabilities: readonly number[],
   cells: readonly CellState[],
+  observed?: readonly CellState[],
+  precision = 'exact',
 ): Set<number> {
+  // A provisional solve is current, but an update can still show old numbers.
+  if (precision !== 'exact' && precision !== 'sampled' && precision !== 'reference') return new Set();
   const unknown = probabilities
     .map((probability, index) => ({ probability, index }))
     .filter(({ probability, index }) =>
-      cells[index] === 'unknown' && Number.isFinite(probability),
+      cells[index] === 'unknown' && (!observed || observed[index] === 'unknown') && Number.isFinite(probability),
     );
   if (unknown.length === 0) return new Set();
   const max = Math.max(...unknown.map(({ probability }) => probability));
@@ -250,6 +281,8 @@ export function mergeOverlayState(
   if (compareVersion(incoming, current) < 0) return current;
   const emphasizeBest = incoming.emphasize_best === true;
   const identical = compareVersion(incoming, current) === 0 &&
+    JSON.stringify(current.client_board) === JSON.stringify(incoming.client_board) &&
+    JSON.stringify(current.review) === JSON.stringify(incoming.review) &&
     current.visible === incoming.visible && current.precision === incoming.precision && current.message === incoming.message &&
     current.emphasize_best === emphasizeBest &&
     current.probabilities.length === incoming.probabilities.length && current.cells.length === incoming.cells.length &&

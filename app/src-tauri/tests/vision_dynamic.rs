@@ -132,10 +132,12 @@ fn replacing_exposed_background_does_not_rotate_it_with_gray_objects() {
     assert_eq!(a.completed_objects.len(), 7);
 }
 #[test]
-fn corrections_remove_conflicting_object_and_candidate_metadata() {
+fn raw_candidate_metadata_matches_the_visible_anchor_and_type() {
     let mut rec = Recognizer::new();
     let f = fixture("other-items");
     let a = rec.analyze(&f, None, Some(25));
+    assert!(a.completed_objects.iter().any(|o| o.x == 1 && o.y == 0));
+    assert_eq!(a.cells[13], "item0");
     for c in &a.candidate_constraints {
         assert_eq!(a.cells[c.anchor], format!("item{}", c.item_index));
         for p in &c.placements {
@@ -147,15 +149,6 @@ fn corrections_remove_conflicting_object_and_candidate_metadata() {
             );
         }
     }
-    rec.correct(1, "item2").unwrap();
-    rec.correct(13, "item2").unwrap();
-    let b = rec.analyze(&f, None, Some(25));
-    assert_eq!(b.cells[1], "item2");
-    assert!(!b.completed_objects.iter().any(|o| o.x == 1 && o.y == 0));
-    assert!(!b
-        .candidate_constraints
-        .iter()
-        .any(|c| c.anchor == 13 && c.item_index != 2));
 }
 
 #[test]

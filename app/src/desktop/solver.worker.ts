@@ -1,4 +1,4 @@
-import init, { solve_snapshot } from '../../public/wasm/wasm_solver';
+import init, { solve_snapshot } from '../../desktop-public/exact-odds/exact_odds';
 import type { SolverRequest, SolverResult } from './contracts.ts';
 
 // One initialization promise per worker, including concurrent queued messages.

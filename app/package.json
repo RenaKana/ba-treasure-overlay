@@ -1,16 +1,15 @@
 {
-  "name": "schale-inventory-management",
+  "name": "ba-treasure-overlay",
   "private": true,
   "packageManager": "pnpm@10.11.0",
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "desktop:dev": "tauri dev",
-    "desktop:build": "tauri build --no-bundle -- --locked",
+    "desktop:dev": "pwsh -NoProfile -File scripts/build-desktop.ps1 -Dev",
+    "desktop:build": "pwsh -NoProfile -File scripts/build-desktop.ps1",
     "test:desktop": "node --experimental-strip-types --test src/desktop/*.test.mjs",
     "dev": "vite",
     "build": "tsc && vite build",
-    "test:event-presets": "node --test .agents/skills/schale-event-support/scripts/check_event_presets.test.mjs && node .agents/skills/schale-event-support/scripts/check_event_presets.mjs",
     "preview": "vite preview",
     "lint:es": "eslint 'src/**/*.{js,jsx,ts,tsx}'",
     "lint:es:fix": "eslint --fix 'src/**/*.{js,jsx,ts,tsx}'",
@@ -24,14 +23,8 @@
     "prepare": "pnpm simple-git-hooks || :"
   },
   "dependencies": {
-    "@emotion/styled": "^11.14.0",
-    "@mui/icons-material": "^5.17.1",
-    "@mui/lab": "5.0.0-alpha.170",
-    "@mui/material": "^5.17.1",
     "@tauri-apps/api": "^2.12.0",
     "i18next": "^24.2.3",
-    "i18next-browser-languagedetector": "^8.2.0",
-    "i18next-http-backend": "^3.0.2",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-i18next": "^15.5.3"

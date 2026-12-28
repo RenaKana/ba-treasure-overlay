@@ -9,6 +9,8 @@ use std::{
 
 #[path = "extraction.rs"]
 mod extraction;
+#[path = "exposed_floor.rs"]
+mod exposed_floor;
 #[path = "tiled.rs"]
 mod tiled;
 #[path = "visible.rs"]
@@ -239,6 +241,7 @@ struct RectangleKey {
 #[derive(PartialEq)]
 struct RectangleInput {
     template_revision: u64,
+    fine: bool,
     cells: Vec<String>,
     pixels: Vec<u8>,
     anchors: Vec<usize>,
@@ -261,6 +264,7 @@ impl RectangleKey {
         cells: &[String],
         anchors: &[&Observation],
         template_revision: u64,
+        fine: bool,
     ) -> RectangleInput {
         let mut pixels = Vec::new();
         let raw = image.as_raw();
@@ -275,6 +279,7 @@ impl RectangleKey {
         }
         RectangleInput {
             template_revision,
+            fine,
             cells: self.cells().map(|cell| cells[cell].clone()).collect(),
             pixels,
             anchors: anchors.iter().map(|o| o.anchor).collect(),
@@ -282,24 +287,67 @@ impl RectangleKey {
     }
 }
 
+pub(crate) use exposed_floor::{FloorBridge, Plateau};
+
+#[derive(PartialEq)]
+pub(crate) struct InputPixels {
+    raster: RgbaImage,
+    cards: [RgbaImage; 3],
+    native_areas: u64,
+    pub(crate) bridges: Vec<FloorBridge>,
+    pub(crate) plateaus: BTreeMap<usize, Plateau>,
+}
+
+fn floor_fields(
+    frame: &RgbaImage,
+    board: Rect,
+    raster: &RgbaImage,
+    analysis: &super::super::Analysis,
+    config: &Config,
+) -> BTreeMap<usize, Plateau> {
+    if analysis.reference_ready == [true; 3] {
+        return exposed_floor::plateaus(frame, board, raster, &analysis.cells, config);
+    }
+    // A cold Finish hides a card. Two completed silhouettes, or one
+    // plus a measured panel rule, must independently agree on the floor.
+    if (0..3).any(|i| !analysis.reference_ready[i] && !analysis.finish[i]) {
+        return BTreeMap::new();
+    }
+    let Some(base) = super::super::floor::shared_paper(
+        &analysis.patches, &analysis.completed_objects, analysis.panel_rule,
+    ) else {
+        return BTreeMap::new();
+    };
+    let mut fields = exposed_floor::plateaus(frame, board, raster, &analysis.cells, config);
+    fields.retain(|_, field| field.confirm_paper(base));
+    fields
+}
+
 /// Exact pixels consumed by the live matcher, using its existing samplers.
 /// The caller has already validated the normalized board and current analysis.
 pub(crate) fn live_input_pixels(
     frame: &RgbaImage,
-    normalized_board: [f64; 4],
+    analysis: &super::super::Analysis,
     content: [f64; 4],
-) -> Option<(RgbaImage, [RgbaImage; 3])> {
+    native_areas: u64,
+    config: &Config,
+) -> Option<InputPixels> {
     let viewport = super::super::content_rect(frame, content)?;
+    let normalized_board = analysis.board?;
     let board = Rect {
         x: normalized_board[0] * frame.width() as f64,
         y: normalized_board[1] * frame.height() as f64,
         w: normalized_board[2] * frame.width() as f64,
         h: normalized_board[3] * frame.height() as f64,
     };
-    Some((
-        read_board(frame, board, MATCH_CELL),
-        std::array::from_fn(|item| read_card(frame, viewport, item)),
-    ))
+    let raster = read_board(frame, board, MATCH_CELL);
+    Some(InputPixels {
+        bridges: exposed_floor::strip_bridges(frame, board, &raster, native_areas),
+        plateaus: floor_fields(frame, board, &raster, analysis, config),
+        raster,
+        cards: std::array::from_fn(|item| read_card(frame, viewport, item)),
+        native_areas,
+    })
 }
 
 impl Session {
@@ -335,6 +383,7 @@ impl Session {
             Some(out),
             backend,
             None,
+            None,
         )
     }
 
@@ -361,6 +410,31 @@ impl Session {
             None,
             Backend::Direct,
             max_elapsed,
+            None,
+        )
+    }
+
+    // The memo key already sampled these exact pixels. Reuse them for
+    // extraction and the search instead of reading all four regions again.
+    pub(crate) fn run_prepared(
+        &mut self,
+        frame: &RgbaImage,
+        analysis: &super::super::Analysis,
+        content: [f64; 4],
+        config: &Config,
+        max_elapsed: Duration,
+        pixels: &InputPixels,
+    ) -> Result<Output, String> {
+        self.run_internal(
+            frame,
+            analysis,
+            content,
+            "live",
+            config,
+            None,
+            Backend::Direct,
+            Some(max_elapsed),
+            Some(pixels),
         )
     }
 
@@ -374,8 +448,10 @@ impl Session {
         out: Option<&Path>,
         backend: Backend,
         max_elapsed: Option<Duration>,
+        prepared: Option<&InputPixels>,
     ) -> Result<Output, String> {
         config.validate()?;
+        let native_areas = prepared.map_or(0, |p| p.native_areas);
         // Offline diagnostics retain their original exhaustive visual candidates.
         // Live caches contain full rectangle searches, never selected placements.
         let live = out.is_none() && backend == Backend::Direct && !config.threshold_free_search;
@@ -401,24 +477,50 @@ impl Session {
             w: normalized[2] * frame.width() as f64,
             h: normalized[3] * frame.height() as f64,
         };
-        let previous = self.templates.clone();
-        let finish = update_cards(frame, viewport, &mut self.templates);
+        let settings = if live {
+            serde_json::to_vec(config).map_err(|e| e.to_string())?
+        } else {
+            self.live_context = None;
+            Vec::new()
+        };
+        let same_config = self
+            .live_context
+            .as_ref()
+            .is_some_and(|old| old.config == settings);
+        let mut finish = [false; 3];
         let mut cards = Vec::new();
         for item in 0..3 {
-            let raw = read_card(frame, viewport, item);
-            if !finish[item] {
-                let (correction, diagnostic) = extraction::repair(&raw, &config.extraction);
-                if let Some(corrected) = correction {
-                    self.templates[item] = corrected;
+            let fresh;
+            let raw = if let Some(input) = prepared {
+                &input.cards[item]
+            } else {
+                fresh = read_card(frame, viewport, item);
+                &fresh
+            };
+            finish[item] = finish_banner(raw);
+            let known = same_config
+                && self.templates[item]
+                    .as_ref()
+                    .is_some_and(|t| &t.image == raw);
+            if !finish[item] && !known {
+                let original = extract(raw.clone());
+                let (correction, diagnostic) =
+                    extraction::repair_extracted(raw, &config.extraction, original.as_ref());
+                let previous = self.templates[item].clone();
+                if let Some(fixed) = correction {
+                    self.templates[item] = fixed;
+                } else {
+                    adopt_card(original, &mut self.templates[item]);
                 }
                 self.extraction_diagnostics[item] = Some(diagnostic);
+                self.refresh_template_revision(item, previous.as_ref());
             }
             if !finish[item] {
                 self.sources[item] = self.templates[item].as_ref().map(|_| id.to_owned());
             }
             let t = self.templates[item].as_ref();
             if let Some(out) = out {
-                export_card(&raw, t, item, out)?;
+                export_card(raw, t, item, out)?;
             }
             cards.push(Card {
                 item_index: item,
@@ -439,8 +541,11 @@ impl Session {
                 }),
             });
         }
-        self.refresh_template_revisions(&previous);
-        let image = read_board(frame, board, MATCH_CELL);
+        // mark() modifies alpha only on this private copy, not on memo input.
+        let mut image = prepared.map_or_else(
+            || read_board(frame, board, MATCH_CELL),
+            |input| input.raster.clone(),
+        );
         if live {
             let context = LiveContext {
                 dimensions: frame.dimensions(),
@@ -448,7 +553,7 @@ impl Session {
                 board: normalized.map(f64::to_bits),
                 shapes: analysis.shapes.clone(),
                 finish,
-                config: serde_json::to_vec(config).map_err(|e| e.to_string())?,
+                config: settings,
             };
             if self.live_context.as_ref() != Some(&context) {
                 self.live_rectangles.clear();
@@ -474,14 +579,43 @@ impl Session {
                 .save(out.join("visibility.png"))
                 .map_err(|e| e.to_string())?;
         }
+        let fresh;
+        let plateaus = if let Some(input) = prepared {
+            &input.plateaus
+        } else {
+            fresh = floor_fields(frame, board, &image, analysis, config);
+            &fresh
+        };
+        exposed_floor::mark(
+            &mut image,
+            &analysis.cells,
+            &analysis.shapes,
+            &self.templates,
+            config,
+            prepared.map_or(&[], |input| input.bridges.as_slice()),
+        );
+        exposed_floor::apply_plateaus(&mut image, &analysis.cells, &self.templates, plateaus);
         let extraction_ms = start.elapsed().as_secs_f64() * 1000.0;
         let start = Instant::now();
+        let mut narrow = [0u64; 3];
         let observations: Vec<_> = analysis
             .cells
             .iter()
             .enumerate()
             .filter(|(_, s)| s.as_str() == "uncertain")
-            .map(|(anchor, _)| observe_cell(&image, id, anchor, config))
+            .map(|(anchor, _)| {
+                let (observation, extent) = measure_cell(
+                    &image, id, anchor, config, native_areas & (1 << anchor) != 0,
+                );
+                if observation.sufficient_evidence {
+                    for (mask, &shape) in narrow.iter_mut().zip(&analysis.shapes) {
+                        if narrow_fragment(extent, shape, config) {
+                            *mask |= 1 << anchor;
+                        }
+                    }
+                }
+                observation
+            })
             .collect();
         let mut state = SearchState::default();
         let mut complete = true;
@@ -489,10 +623,12 @@ impl Session {
         let mut live_jobs = Vec::new();
         let mut live_output = Vec::new();
         let rotations: [BTreeMap<_, _>; 3] = std::array::from_fn(|item| {
-            self.templates[item].as_ref().map_or_else(BTreeMap::new, |t| {
-                (0..360).step_by(config.coarse_angle_step)
-                    .map(|angle| (angle, Rotation::new(t, angle as f64))).collect()
-            })
+            if observations.is_empty() {
+                return BTreeMap::new();
+            }
+            self.templates[item]
+                .as_ref()
+                .map_or_else(BTreeMap::new, |t| coarse_rotations(t, narrow[item] != 0, config))
         });
         // Each legal rectangle and coarse angular basin retains its own nuisance optimum.
         // The gated path preserves all coarse candidates. Threshold-free output
@@ -546,12 +682,16 @@ impl Session {
                         self.live_rectangles.remove(&rectangle);
                         continue;
                     }
+                    // A native corroboration can change the angular search
+                    // even if the normalized tile itself hasn't changed.
+                    let fine = anchors.iter().any(|o| narrow[item] & (1 << o.anchor) != 0);
                     let cache_input = live.then(|| {
                         rectangle.input(
                             &image,
                             &analysis.cells,
                             &anchors,
                             self.source_revisions[item],
+                            fine,
                         )
                     });
                     if let Some(input) = &cache_input {
@@ -588,6 +728,7 @@ impl Session {
                             anchors,
                             template: t,
                             rotations,
+                            fine,
                             output_index: live_output.len(),
                         });
                         live_output.push(Vec::new());
@@ -595,7 +736,7 @@ impl Session {
                     }
                     if !search_rectangle(
                         &mut self.tile_cache, backend, rectangle,
-                        self.source_revisions[item], &image, t, rotations,
+                        self.source_revisions[item], &image, t, rotations, fine,
                         &anchors, &analysis.cells, config, deadline, &mut state,
                     ) {
                         complete = false;
@@ -721,14 +862,19 @@ impl Session {
             },
         })
     }
+    fn refresh_template_revision(&mut self, item: usize, previous: Option<&CardTemplate>) {
+        if !tiled::same_template(previous, self.templates[item].as_ref()) {
+            self.source_revisions[item] = self.source_revisions[item].wrapping_add(1);
+            self.tile_cache.invalidate(item);
+            self.live_rectangles
+                .retain(|rectangle, _| rectangle.item_index != item);
+        }
+    }
+
+    #[cfg(test)]
     fn refresh_template_revisions(&mut self, previous: &[Option<CardTemplate>; 3]) {
         for (item, old) in previous.iter().enumerate() {
-            if !tiled::same_template(old.as_ref(), self.templates[item].as_ref()) {
-                self.source_revisions[item] = self.source_revisions[item].wrapping_add(1);
-                self.tile_cache.invalidate(item);
-                self.live_rectangles
-                    .retain(|rectangle, _| rectangle.item_index != item);
-            }
+            self.refresh_template_revision(item, old.as_ref());
         }
     }
 }
@@ -759,6 +905,7 @@ struct LiveSearchJob<'a> {
     anchors: Vec<&'a Observation>,
     template: &'a CardTemplate,
     rotations: &'a BTreeMap<usize, Rotation>,
+    fine: bool,
     output_index: usize,
 }
 
@@ -785,6 +932,7 @@ fn search_live_jobs(
                 image,
                 job.template,
                 job.rotations.range(angles),
+                job.fine,
                 &job.anchors,
                 cells,
                 config,
@@ -903,6 +1051,36 @@ fn merge_live_search_parts(
     results
 }
 
+// With a long item, half a coarse angle step at the far end can move
+// the template by more than the entire visible stroke. Compare that
+// displacement to the observed equivalent width (area / cell side).
+fn narrow_fragment(area: f64, [w, h]: [u32; 2], cfg: &Config) -> bool {
+    let radius = (w as f64).hypot(h as f64) * MATCH_CELL as f64 / 2.;
+    let motion = (cfg.coarse_angle_step as f64 / 2.).to_radians().sin();
+    cfg.coarse_offset_rescue
+        && cfg.coarse_angle_step >= 3
+        && area < radius * motion * MATCH_CELL as f64
+}
+
+fn coarse_rotations(
+    card: &CardTemplate,
+    fine: bool,
+    cfg: &Config,
+) -> BTreeMap<usize, Rotation> {
+    let mut rotations = BTreeMap::new();
+    for angle in (0..360).step_by(cfg.coarse_angle_step) {
+        rotations.insert(angle, Rotation::new(card, angle as f64));
+        if fine {
+            // Interleave both thirds; all original basins are still searched.
+            let offset = cfg.coarse_angle_step / 3;
+            for a in [angle + offset, angle + cfg.coarse_angle_step - offset] {
+                rotations.insert(a, Rotation::new(card, a as f64));
+            }
+        }
+    }
+    rotations
+}
+
 fn search_rectangle<'rotation>(
     tile_cache: &mut tiled::Cache,
     backend: Backend,
@@ -911,6 +1089,7 @@ fn search_rectangle<'rotation>(
     image: &RgbaImage,
     t: &CardTemplate,
     rotations: impl IntoIterator<Item = (&'rotation usize, &'rotation Rotation)>,
+    fine: bool,
     anchors: &[&Observation],
     cells: &[String],
     config: &Config,
@@ -933,14 +1112,31 @@ fn search_rectangle<'rotation>(
         foreground_evaluations,
         foreground_basins,
     } = state;
-    for (&angle, &r) in rotations {
+    // A padded illustration can expose only tips in an end cell. Sample
+    // down to half a cell of padding per end, leaving the measured color,
+    // minimum core area, bidirectional and uniqueness gates unchanged.
+    let min_fill = config.fills.iter().copied().fold(1., f64::min);
+    let padded = 1. - 1. / cw.max(ch) as f64;
+    let extra = (fine && padded > 0. && padded < min_fill)
+        .then_some([padded, (padded + min_fill) * 0.5]);
+    // Keep the original offset rescue and its complete refinement ahead of
+    // the padded scales. A padded seed must not displace that search.
+    let scales = std::iter::once(config.fills.as_slice())
+        .chain(extra.as_ref().map(|v| v.as_slice()));
+    let basins = rotations
+        .into_iter()
+        .flat_map(|rotation| scales.clone().map(move |fills| (rotation, fills)));
+    for ((&angle, &r), fills) in basins {
+        if !fine && angle % config.coarse_angle_step != 0 {
+            continue;
+        }
         if ((r.w / r.h) / (cw as f64 / ch as f64)).ln().abs() > config.aspect_log_tolerance {
             continue;
         }
         let mut seed: Option<Candidate> = None;
         let mut seed_tiles = None;
         let mut foreground_seed = None;
-        for &fill in &config.fills {
+        for &fill in fills {
             if budget_exhausted(config, *evaluations, deadline) {
                 return false;
             }
@@ -1012,7 +1208,7 @@ fn search_rectangle<'rotation>(
         }
         if seed.is_none() && config.coarse_offset_rescue {
             if let Some(refine) = config.refine.first() {
-                for &fill in &config.fills {
+                for &fill in fills {
                     for &dy in &refine.offsets {
                         for &dx in &refine.offsets {
                             if dx == 0.0 && dy == 0.0 {
@@ -1355,8 +1551,13 @@ fn push_backend_pose(
 ) {
     if let Some(tiles) = tiles {
         tiled::push_pose(out, image, t, c, o, item, cells, cfg, tiles, revision);
-    } else {
-        push_pose(out, image, t, c, o, item, cells, cfg);
+    } else if (cfg.threshold_free_search || c.score <= cfg.max_color_error)
+        && c.counts[o.anchor] >= cfg.min_anchor_pixels
+    {
+        // The RGB gate already ran. Materialize only its surviving visible
+        // pixels; edge, reverse, foreground and weighted-core now share them.
+        let tiles = tiled::Transformed::sample_tiles(t, Rotation::new(t, c.angle), c, Some(cells));
+        tiled::score_pose(out, image, t, c, o, item, cells, cfg, &tiles, None);
     }
 }
 
@@ -1570,30 +1771,77 @@ fn refine_foreground(
     }
     true
 }
-fn reliable(p: [u8; 3], cfg: &Config) -> bool {
+fn chromatic_or_dark(p: [u8; 3], cfg: &Config) -> bool {
     let max = *p.iter().max().unwrap();
     let min = *p.iter().min().unwrap();
-    !super::super::selection_green(p)
-        && (max - min > cfg.foreground_chroma || max < cfg.foreground_dark)
+    max - min > cfg.foreground_chroma || max < cfg.foreground_dark
 }
 
-fn observe_cell(image: &RgbaImage, id: &str, anchor: usize, cfg: &Config) -> Observation {
+fn reliable(p: [u8; 3], cfg: &Config) -> bool {
+    chromatic_or_dark(p, cfg) && !super::super::selection_green(p)
+}
+
+// The normalized board keeps RGB intact for template-core and edge comparisons.
+fn is_foreground(image: &RgbaImage, x: usize, y: usize, p: [u8; 3], cfg: &Config) -> bool {
+    image.get_pixel(x as u32, y as u32)[3] != 0 && reliable(p, cfg)
+}
+
+// A wash across a tile can leave a convincing but different item section.
+// Detect a straight partition of the raw color evidence, before suppressing
+// exterior pixels. Both sides must be substantial, with at most one mixed
+// scanline at the antialiased boundary. Check both axes and both directions.
+fn straight_cut(lines: &[usize; MATCH_CELL], cfg: &Config) -> bool {
+    let b = cfg.reliable_border;
+    let Some(inner) = lines.get(b..MATCH_CELL - b) else {
+        return false;
+    };
+    let width = inner.len();
+    let blank = inner.iter().filter(|&&n| n == 0).count();
+    let full = inner.iter().filter(|&&n| n == width).count();
+    blank.min(full) * width >= cfg.min_anchor_pixels
+        && blank + full + 1 >= width
+        && (inner.is_sorted() || inner.iter().rev().is_sorted())
+}
+
+#[cfg(test)]
+fn observe_cell(image: &RgbaImage, id: &str, anchor: usize, cfg: &Config) -> (Observation, f64) {
+    measure_cell(image, id, anchor, cfg, false)
+}
+
+fn measure_cell(
+    image: &RgbaImage,
+    id: &str,
+    anchor: usize,
+    cfg: &Config,
+    native_area: bool,
+) -> (Observation, f64) {
     let mut values = Vec::new();
     let mut border_pixels = 0;
-    for y in 0..MATCH_CELL {
-        for x in 0..MATCH_CELL {
-            let p = rgb(
-                image,
-                anchor % COLS * MATCH_CELL + x,
-                anchor / COLS * MATCH_CELL + y,
-            );
-            if !reliable(p, cfg) {
+    let mut extent = 0.;
+    let (mut rows, mut columns) = ([0; MATCH_CELL], [0; MATCH_CELL]);
+    let (x0, y0) = (anchor % COLS * MATCH_CELL, anchor / COLS * MATCH_CELL);
+    for (y, row) in rows.iter_mut().enumerate() {
+        for (x, column) in columns.iter_mut().enumerate() {
+            let [r, g, b, alpha] = image.get_pixel((x0 + x) as u32, (y0 + y) as u32).0;
+            let edge = x.min(y).min(MATCH_CELL - 1 - x).min(MATCH_CELL - 1 - y);
+            let border = edge < cfg.reliable_border;
+            let p = [r, g, b];
+            // A lime highlight is chromatic even when the selection
+            // exclusion below makes it unsuitable as positive item ink.
+            let colored = chromatic_or_dark(p, cfg);
+            if colored && !border {
+                *row += 1;
+                *column += 1;
+            }
+            if alpha == 0 {
                 continue;
             }
-            let border = x < cfg.reliable_border
-                || x >= MATCH_CELL - cfg.reliable_border
-                || y < cfg.reliable_border
-                || y >= MATCH_CELL - cfg.reliable_border;
+            // Only measured floor narrows the upper bound. Pale or low-chroma
+            // pixels may be part of a large item, even when not reliable ink.
+            extent += if border { cfg.low_confidence_weight } else { 1. };
+            if !colored || super::super::selection_green(p) {
+                continue;
+            }
             if border {
                 border_pixels += 1;
             } else {
@@ -1601,23 +1849,43 @@ fn observe_cell(image: &RgbaImage, id: &str, anchor: usize, cfg: &Config) -> Obs
             }
         }
     }
-    let mean = values.iter().sum::<f64>() / values.len().max(1) as f64;
-    let std = (values.iter().map(|p| (p - mean).powi(2)).sum::<f64>() / values.len().max(1) as f64)
-        .sqrt();
+    let (std, varied) = texture(&mut values);
     // Count observed border foreground as low confidence, as V already does.
     // Retain interior-only texture and the existing minimum; this does not
     // change candidate generation, its template-core count, or any score.
     let effective = values.len() as f64 + border_pixels as f64 * cfg.low_confidence_weight;
-    Observation {
+    let observation = Observation {
         id: format!("{id}:cell-{anchor}"),
         anchor,
         texture_std: std,
         reliable_foreground_pixels: values.len(),
         border_reliable_foreground_pixels: border_pixels,
         effective_foreground_pixels: effective,
-        sufficient_evidence: effective >= cfg.min_anchor_pixels as f64
-            && std >= cfg.min_texture_std,
+        // Either raster must meet the same physical area. Native support
+        // never waives texture or cut/occlusion checks on this observation.
+        sufficient_evidence: (effective >= cfg.min_anchor_pixels as f64 || native_area)
+            && std >= cfg.min_texture_std
+            && varied
+            && !straight_cut(&rows, cfg)
+            && !straight_cut(&columns, cfg),
+    };
+    (observation, extent)
+}
+
+pub(crate) fn texture(values: &mut [f64]) -> (f64, bool) {
+    if values.is_empty() {
+        return (0., false);
     }
+    let mean = values.iter().sum::<f64>() / values.len() as f64;
+    let std = (values.iter().map(|p| (p - mean).powi(2)).sum::<f64>() / values.len() as f64)
+        .sqrt();
+    // An otherwise flat obstruction can pass the standard deviation test
+    // on antialiased edges alone. Require variation in the middle half too.
+    let quartile = values.len() / 4;
+    let upper = values.len() - 1 - quartile;
+    let low = *values.select_nth_unstable_by(quartile, f64::total_cmp).1;
+    let high = *values.select_nth_unstable_by(upper, f64::total_cmp).1;
+    (std, low < high)
 }
 
 /// Explicit replay derivatives, kept in the source screenshot's split/group.
@@ -1710,6 +1978,8 @@ pub fn derive(original: &RgbaImage, kind: &str) -> Result<RgbaImage, String> {
     }
     Ok(frame)
 }
+// Independent, non-materialized reference scorer for exact parity tests.
+#[cfg(test)]
 fn push_pose(
     out: &mut Vec<Pose>,
     image: &RgbaImage,
@@ -1771,7 +2041,7 @@ fn push_pose(
                 bad += weight * f64::from(error > cfg.mismatch_error);
                 effective += weight;
             }
-            if reliable(observed, cfg) {
+            if is_foreground(image, bx, by, observed, cfg) {
                 actual_n += weight;
                 if !predicted || error > cfg.mismatch_error {
                     unexplained += weight;
@@ -1930,6 +2200,87 @@ mod tests {
     }
 
     #[test]
+    fn a_washed_out_side_cannot_confirm_the_other_half() {
+        let cfg = config();
+        for vertical in [true, false] {
+            for reverse in [true, false] {
+                let side = MATCH_CELL as u32;
+                let image = RgbaImage::from_fn(side, side, |x, y| {
+                    let d = if vertical { x } else { y };
+                    if (d < side / 2) == reverse {
+                        let light = 225 + ((x + y) % 16) as u8;
+                        Rgba([light, light, light, 255])
+                    } else {
+                        // Some of the saturated water is already marked as
+                        // exterior. It must still count for detecting a cut.
+                        let r = if (x + y) % 2 == 0 { 140 } else { 30 };
+                        if x == y {
+                            Rgba([115, 196, 70, 255])
+                        } else {
+                            Rgba([r, 110, 56, if (x + y) % 5 == 0 { 0 } else { 255 }])
+                        }
+                    }
+                });
+                let (o, _) = observe_cell(&image, "wash", 0, &cfg);
+                assert!(o.texture_std > cfg.min_texture_std);
+                assert!(o.reliable_foreground_pixels >= cfg.min_anchor_pixels);
+                assert!(!o.sufficient_evidence);
+            }
+        }
+    }
+
+    #[test]
+    fn pale_pixels_do_not_prove_a_small_fragment() {
+        let mut cfg = config();
+        cfg.coarse_offset_rescue = true;
+        let sample = |alpha| {
+            let mut image = RgbaImage::from_pixel(
+                MATCH_CELL as u32,
+                MATCH_CELL as u32,
+                Rgba([236, 240, 245, alpha]),
+            );
+            for y in 6..26 {
+                for x in 13..17 {
+                    let r = if y % 2 == 0 { 80 } else { 160 };
+                    image.put_pixel(x, y, Rgba([r, 30, 65, 255]));
+                }
+            }
+            observe_cell(&image, "strip", 0, &cfg)
+        };
+        let (pale, unknown_area) = sample(255);
+        let (strip, known_area) = sample(0);
+        assert!(pale.sufficient_evidence && strip.sufficient_evidence);
+        assert_eq!(pale.effective_foreground_pixels, strip.effective_foreground_pixels);
+        assert!(!narrow_fragment(unknown_area, [4, 1], &cfg));
+        assert!(narrow_fragment(known_area, [4, 1], &cfg));
+        assert!(narrow_fragment(known_area, [1, 4], &cfg));
+    }
+
+    #[test]
+    fn flat_patch_with_a_blended_outline_is_not_a_textured_anchor() {
+        let cfg = config();
+        let mut image = RgbaImage::from_pixel(
+            (COLS * MATCH_CELL) as u32,
+            (ROWS * MATCH_CELL) as u32,
+            Rgba([240, 240, 240, 255]),
+        );
+        for y in 6..26 {
+            for x in 6..26 {
+                let p = if x == 6 || x == 25 || y == 6 || y == 25 {
+                    [135, 110, 140, 255]
+                } else {
+                    [91, 43, 65, 255]
+                };
+                image.put_pixel(x, y, Rgba(p));
+            }
+        }
+        let (o, _) = observe_cell(&image, "flat-with-edge", 0, &cfg);
+        assert!(o.reliable_foreground_pixels >= cfg.min_anchor_pixels);
+        assert!(o.texture_std > cfg.min_texture_std);
+        assert!(!o.sufficient_evidence);
+    }
+
+    #[test]
     fn observation_border_count_uses_existing_confidence_without_lowering_minimum() {
         let cfg = config();
         for anchor in [0, COLS * ROWS - 1] {
@@ -1959,14 +2310,14 @@ mod tests {
                     }
                 }
             }
-            let o = observe_cell(&image, "weighted-border", anchor, &cfg);
+            let (o, _) = observe_cell(&image, "weighted-border", anchor, &cfg);
             assert_eq!(o.reliable_foreground_pixels, 43);
             assert_eq!(o.border_reliable_foreground_pixels, 109);
             assert!((o.effective_foreground_pixels - 53.9).abs() < 1e-10);
             assert!(o.texture_std >= 6.0 && o.sufficient_evidence);
             let mut no_border_weight = cfg.clone();
             no_border_weight.low_confidence_weight = 0.0;
-            let control = observe_cell(&image, "zero-border-weight", anchor, &no_border_weight);
+            let (control, _) = observe_cell(&image, "zero-border-weight", anchor, &no_border_weight);
             assert_eq!(control.effective_foreground_pixels, 43.0);
             assert_eq!(control.texture_std, o.texture_std);
             assert!(!control.sufficient_evidence);
@@ -1996,7 +2347,7 @@ mod tests {
                 }
             }
         }
-        let border_only = observe_cell(&image, "border-only", 0, &cfg);
+        let (border_only, _) = observe_cell(&image, "border-only", 0, &cfg);
         assert_eq!(border_only.border_reliable_foreground_pixels, 348);
         assert!((border_only.effective_foreground_pixels - 34.8).abs() < 1e-10);
         assert_eq!(border_only.texture_std, 0.0);
@@ -2008,7 +2359,7 @@ mod tests {
                 Rgba([80, 80, 80, 255]),
             );
         }
-        let flat = observe_cell(&image, "flat-interior", 0, &cfg);
+        let (flat, _) = observe_cell(&image, "flat-interior", 0, &cfg);
         assert!(flat.effective_foreground_pixels > cfg.min_anchor_pixels as f64);
         assert_eq!(
             flat.texture_std, 0.0,
@@ -2024,7 +2375,7 @@ mod tests {
             (ROWS * MATCH_CELL) as u32,
             Rgba([100, 220, 50, 255]),
         );
-        let o = observe_cell(&image, "selection", 0, &config());
+        let (o, _) = observe_cell(&image, "selection", 0, &config());
         assert_eq!(o.reliable_foreground_pixels, 0);
         assert_eq!(o.border_reliable_foreground_pixels, 0);
         assert_eq!(o.effective_foreground_pixels, 0.0);
@@ -2393,7 +2744,7 @@ mod tests {
         }
         let observations: Vec<_> = cells.iter().enumerate()
             .filter(|(_, cell)| cell.as_str() == "uncertain")
-            .map(|(anchor, _)| observe_cell(&image, "batch", anchor, &cfg)).collect();
+            .map(|(anchor, _)| observe_cell(&image, "batch", anchor, &cfg).0).collect();
         let anchors: Vec<_> = observations.iter().collect();
         c = evaluate(&image, &t, r, &c, &cells).unwrap();
         assert!(anchors.iter().filter(|o| c.counts[o.anchor] >= cfg.min_anchor_pixels).count() > 1);
@@ -2749,6 +3100,7 @@ mod tests {
                 },
                 RectangleInput {
                     template_revision: 1,
+                    fine: false,
                     cells: vec!["uncertain".into()],
                     pixels: vec![],
                     anchors: vec![x],
@@ -2770,7 +3122,7 @@ mod tests {
             .step_by(cfg.coarse_angle_step)
             .map(|angle| (angle, Rotation::new(&template, angle as f64)))
             .collect();
-        let observation = observe_cell(&frame, "panic", 10, &cfg);
+        let (observation, _) = observe_cell(&frame, "panic", 10, &cfg);
         let jobs: Vec<_> = (0..2)
             .map(|output_index| LiveSearchJob {
                 rectangle: RectangleKey {
@@ -2782,6 +3134,7 @@ mod tests {
                 },
                 input: RectangleInput {
                     template_revision: 1,
+                    fine: false,
                     cells: Vec::new(),
                     pixels: Vec::new(),
                     anchors: vec![10],
@@ -2789,6 +3142,7 @@ mod tests {
                 anchors: vec![&observation],
                 template: &template,
                 rotations: &rotations,
+                fine: false,
                 output_index,
             })
             .collect();

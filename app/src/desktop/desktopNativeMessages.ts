@@ -6,6 +6,7 @@ const messageTemplates: readonly [RegExp, string, readonly string[]][] = [
   [/^已观察 (\d+) 格未翻开、(\d+) 格为空$/, '已观察 {{hidden}} 格未翻开、{{empty}} 格为空', ['hidden', 'empty']],
   [/^未读到物品 (.+) 的尺寸$/, '未读到物品 {{items}} 的尺寸', ['items']],
   [/^未读到物品 (.+) 的剩余件数$/, '未读到物品 {{items}} 的剩余件数', ['items']],
+  [/^物品 (\d+) 的数量识别失败：([^；]+)$/, '物品 {{item}} 的数量识别失败：{{reason}}', ['item', 'reason']],
   [/^物品 (.+) 的尺寸无法放入 9×5 棋盘（含旋转）$/, '物品 {{items}} 的尺寸无法放入 9×5 棋盘（含旋转）', ['items']],
   [/^物品 (.+) 的剩余件数超出支持范围（0–7 件）$/, '物品 {{items}} 的剩余件数超出支持范围（0–7 件）', ['items']],
 ];
@@ -21,6 +22,7 @@ export function translateDesktopMessage(message: string, t: TFunction<'desktop'>
     [/^操作未保存，请重试：(.+)$/s, '操作未保存，请重试：{{message}}'],
     [/^计算失败：(.+)；可校正或重试$/s, '计算失败：{{message}}；可校正或重试'],
     [/^(.+)，请刷新或校正$/, '{{message}}，请刷新或校正'],
+    [/^(.+)，画面变化后自动重试$/, '{{message}}，画面变化后自动重试'],
   ];
   for (const [pattern, key] of nestedWrappers) {
     const matched = message.match(pattern);
@@ -44,7 +46,9 @@ export function translateDesktopMessage(message: string, t: TFunction<'desktop'>
     const matched = message.match(pattern);
     if (matched === null) continue;
     return t(key, Object.fromEntries(names.map((name, index) => [
-      name, name === 'items' ? matched[index + 1].split('、').join(t('、')) : name === 'count' ? Number(matched[index + 1]) : matched[index + 1],
+      name, name === 'items' ? matched[index + 1].split('、').join(t('、'))
+        : name === 'reason' ? translateDesktopMessage(matched[index + 1], t)
+        : name === 'count' ? Number(matched[index + 1]) : matched[index + 1],
     ])));
   }
   return t('诊断详情：{{detail}}', { detail: message });

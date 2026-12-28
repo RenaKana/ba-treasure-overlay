@@ -49,7 +49,7 @@ impl ObservedResult {
     }
 }
 
-/// Native counterpart of `solve_observed`, useful for tests and timing fixtures.
+/// Compute probabilities using the board's original inventory and observed hits.
 pub fn solve_observed_native(input: ObservedInput) -> ObservedResult {
     match solve_inner(input) {
         Ok(result) => result,

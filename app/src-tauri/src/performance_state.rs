@@ -48,16 +48,40 @@ pub struct PreviewKey {
 pub struct PreviewThrottle {
     last_ms: Option<u64>,
     last_key: Option<PreviewKey>,
+    deferred: bool,
 }
 
 impl PreviewThrottle {
+    pub fn is_current(&self, key: &PreviewKey) -> bool {
+        !self.deferred && self.last_key.as_ref() == Some(key)
+    }
+
+    // Identical evidence refers to the preceding capture, which may have
+    // been throttled. Do not freeze that change behind an older preview.
+    pub fn can_reuse(&self, key: &PreviewKey) -> bool {
+        !self.deferred
+            && self.last_key.as_ref().is_some_and(|last| {
+                last.dimensions == key.dimensions
+                    && last.content == key.content
+                    && last.board == key.board
+            })
+    }
+
+    pub fn defer(&mut self) {
+        self.deferred = true;
+    }
+
     pub fn needs_preview(&self, now: u64, key: &PreviewKey, force: bool) -> bool {
-        force || self.last_key.as_ref() != Some(key)
-            || self.last_ms.is_none_or(|last| now.saturating_sub(last) >= REPEATED_PREVIEW_INTERVAL_MS)
+        force
+            || self.last_key.as_ref() != Some(key)
+            || self
+                .last_ms
+                .is_none_or(|last| now.saturating_sub(last) >= REPEATED_PREVIEW_INTERVAL_MS)
     }
 
     // Call only after the frame still passes the session/version checks.
     pub fn published(&mut self, now: u64, key: PreviewKey) {
+        self.deferred = false;
         self.last_ms = Some(now);
         self.last_key = Some(key);
     }
@@ -76,6 +100,22 @@ mod tests {
             status: "ready".into(),
             message: "棋盘已同步".into(),
         }
+    }
+
+    #[test]
+    fn a_recheck_must_not_suppress_a_changed_or_deferred_snapshot() {
+        let mut throttle = PreviewThrottle::default();
+        let key = ready_preview();
+        throttle.published(10, key.clone());
+        assert!(throttle.is_current(&key));
+        let mut next = key.clone();
+        next.revision += 1;
+        assert!(!throttle.is_current(&next));
+        next = key.clone();
+        next.content = None;
+        assert!(!throttle.is_current(&next));
+        throttle.defer();
+        assert!(!throttle.is_current(&key));
     }
 
     #[test]
@@ -138,6 +178,27 @@ mod tests {
             assert!(!throttle.needs_preview(now, &key, false));
         }
         assert!(throttle.needs_preview(2000, &key, false));
+    }
+
+    #[test]
+    fn unchanged_capture_must_not_freeze_a_deferred_preview() {
+        let mut throttle = PreviewThrottle::default();
+        let key = ready_preview();
+        throttle.published(1000, key.clone());
+        // The stability gate changed, not the underlying image.
+        assert!(throttle.can_reuse(&PreviewKey {
+            revision: 4,
+            ..key.clone()
+        }));
+        assert!(!throttle.can_reuse(&PreviewKey {
+            board: None,
+            ..key.clone()
+        }));
+        assert!(!throttle.needs_preview(1200, &key, false));
+        throttle.defer();
+        assert!(!throttle.can_reuse(&key));
+        throttle.published(1400, key.clone());
+        assert!(throttle.can_reuse(&key));
     }
 
     #[test]

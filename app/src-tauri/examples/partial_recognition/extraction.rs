@@ -1,12 +1,7 @@
 //! Experimental correction at the raw-mask boundary, before legacy morphology.
-//! Only current-card evidence is used. Production extract/update_cards are unchanged.
+//! Use the same foreground evidence as production extract() before attempting repair.
 use super::*;
 use std::collections::BTreeSet;
-
-// The normalized card sampling domain is identical to production extract().
-const SAMPLE_START: usize = 22;
-const SAMPLE_END: usize = 105;
-const SAMPLE_STEP: usize = 2;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -28,7 +23,7 @@ impl Default for Config {
 }
 impl Config {
     pub fn validate(&self) -> Result<(), String> {
-        let rows = (SAMPLE_START..SAMPLE_END).step_by(SAMPLE_STEP).count();
+        let rows = CARD_MARGIN_ROWS.step_by(2).count();
         if !self.color_error_max.is_finite()
             || !(0.0..=255.0).contains(&self.color_error_max)
             || self.vertical_bands == 0
@@ -56,8 +51,17 @@ pub struct Diagnostic {
 
 /// Outer Option means a correction was attempted; inner None revokes an invalid
 /// corrected template instead of retaining an older identity as a fallback.
-pub(super) fn repair(card: &RgbaImage, cfg: &Config) -> (Option<Option<CardTemplate>>, Diagnostic) {
+#[cfg(test)]
+fn repair(card: &RgbaImage, cfg: &Config) -> (Option<Option<CardTemplate>>, Diagnostic) {
     let original = extract(card.clone());
+    repair_extracted(card, cfg, original.as_ref())
+}
+
+pub(super) fn repair_extracted(
+    card: &RgbaImage,
+    cfg: &Config,
+    original: Option<&CardTemplate>,
+) -> (Option<Option<CardTemplate>>, Diagnostic) {
     let old_count = original
         .as_ref()
         .map(|t| t.mask.iter().filter(|&&v| v).count());
@@ -164,35 +168,15 @@ fn touches(b: Bounds) -> bool {
 }
 type MarginRow = [(usize, usize, [u8; 3]); 6];
 fn raw_mask(card: &RgbaImage) -> (Option<Vec<bool>>, Vec<MarginRow>) {
-    let samples: Vec<MarginRow> = (SAMPLE_START..SAMPLE_END)
-        .step_by(SAMPLE_STEP)
-        .map(|y| [0, 2, 4, CARD_W - 5, CARD_W - 3, CARD_W - 1].map(|x| (x, y, rgb(card, x, y))))
+    let samples: Vec<MarginRow> = CARD_MARGIN_ROWS
+        .step_by(2)
+        .map(|y| CARD_MARGIN_X.map(|x| (x, y, rgb(card, x, y))))
         .collect();
     let margin: Vec<_> = samples
         .iter()
         .flat_map(|row| row.iter().map(|&(_, _, p)| p))
         .collect();
-    let median = std::array::from_fn(|c| {
-        let mut values: Vec<_> = margin.iter().map(|p| p[c]).collect();
-        values.sort_unstable();
-        values[values.len() / 2]
-    });
-    // Keep production palette unchanged. Repainting margins would relearn a
-    // different background and change unrelated sprite pixels.
-    let palette: Vec<_> = margin
-        .into_iter()
-        .filter(|p| distance(*p, median) < 16.0)
-        .collect();
-    if palette.len() < 60 {
-        return (None, samples);
-    }
-    let mask = (0..CARD_W * CARD_H)
-        .map(|i| {
-            let p = rgb(card, i % CARD_W, i / CARD_W);
-            palette.iter().all(|&bg| distance(p, bg) > 12.0)
-        })
-        .collect();
-    (Some(mask), samples)
+    (card_ink(card, margin).map(|(mask, _)| mask), samples)
 }
 
 // This tail mirrors extract() exactly, using its existing morphology/component
@@ -277,6 +261,28 @@ mod tests {
             [b.bounds.x, b.bounds.y, b.bounds.w, b.bounds.h]
         );
     }
+    #[test]
+    fn interleaved_margin_shade_needs_matching_edges() {
+        let mut card =
+            RgbaImage::from_pixel(CARD_W as u32, CARD_H as u32, Rgba([85, 135, 165, 255]));
+        let edge = Rgba([71, 121, 151, 255]);
+        let line = Rgba([60, 110, 140, 255]);
+        let (x, y) = (CARD_W / 2, CARD_MARGIN_ROWS.start + 17);
+        card.put_pixel(0, y as u32, edge);
+        card.put_pixel(x as u32, (y + 1) as u32, line);
+        let is_ink = |card: &RgbaImage| raw_mask(card).0.unwrap()[(y + 1) * CARD_W + x];
+        assert!(is_ink(&card), "a single edge cannot teach a new shade");
+        card.put_pixel((CARD_W - 1) as u32, y as u32, edge);
+        assert!(!is_ink(&card), "both edges witness the antialiased ruling");
+        for x in [0, CARD_W - 1] {
+            card.put_pixel(x as u32, y as u32, line);
+        }
+        assert!(
+            is_ink(&card),
+            "edge agreement outside the palette is not enough"
+        );
+    }
+
     #[test]
     fn legacy_tail_and_clean_rotated_cards_are_exact_noops() {
         let original = frame();

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { armSolverTimeout, SOLVER_TIMEOUT_MS } from './solverTimeout.ts';
+import { canEditParameters, parameterChange } from './parameters.ts';
+import { categoryAnchor, editBoardKey, movePlacement, placementAt, previewPlacement, rotatePlacement } from './recovery.ts';
 import {
   bestCells,
   calculationKey,
@@ -10,6 +12,7 @@ import {
   filterMask,
   isCurrentResult,
   projectSolverSnapshot,
+  projectionKey,
   selectedProbabilities,
   selectionRect,
   shouldAcceptCapture,
@@ -107,6 +110,48 @@ test('only confirmed ready boards with a valid solver projection can calculate',
   assert.equal(canCalculate(ready({ cells: completedCells })), true);
 });
 
+test('a dashed box uses its own current projection, without changing raw observations', () => {
+  const state = ready({ status: 'waiting_item', remaining: 44 });
+  state.cells[4] = 'uncertain';
+  const placements = [{ item_index: 0, x: 4, y: 0, width: 2, height: 1 }];
+  const input = { cells: Array(45).fill('unknown'), items: structuredClone(state.items), placements };
+  input.cells[4] = input.cells[5] = 'completed';
+  input.items[0].remaining_count -= 1;
+  state.review = {
+    reason: 'ambiguous_layout', cells: [...state.cells], input,
+    rejected: [4], unread: [], placed: [], tentative: placements,
+  };
+  assert.equal(canCalculate(state), true);
+  assert.equal(projectionKey(state, input), null);
+  const solver = projectSolverSnapshot(state);
+  assert.equal(solver.items[0].remaining_count, 1);
+  assert.equal(state.items[0].remaining_count, 2);
+  assert.deepEqual(solver.cells.slice(4, 6), ['completed', 'completed']);
+  assert.equal(Object.hasOwn(solver, 'placements'), false);
+  assert.deepEqual(uniquePartialPlacements(state), placements);
+  assert.equal(state.cells[4], 'uncertain');
+  assert.notEqual(calculationKey(state), calculationKey(ready()));
+  const current = overlayState({ review: state.review });
+  const incoming = overlayState({ review: { ...state.review, rejected: [], unread: [4] } });
+  assert.strictEqual(mergeOverlayState(current, incoming), incoming);
+  for (const status of ['paused', 'away', 'error', 'manual', 'searching']) {
+    assert.equal(canCalculate({ ...state, status }), false);
+  }
+  state.review.input = null;
+  assert.equal(canCalculate(state), false);
+});
+
+test('OBS canvas clears on focus loss and tracks the same reading through client resizes', () => {
+  const client_board = { x: 0.46, y: 0.29, width: 0.41, height: 0.43 };
+  const current = overlayState({ client_board, visible: true });
+  const hidden = { ...current, visible: false };
+  assert.strictEqual(mergeOverlayState(current, hidden), hidden);
+  assert.strictEqual(mergeOverlayState(hidden, current), current);
+  const moved = { ...current, client_board: { ...client_board, x: 0.47 } };
+  assert.strictEqual(mergeOverlayState(current, moved), moved);
+  assert.strictEqual(mergeOverlayState(moved, structuredClone(moved)), moved);
+});
+
 test('duplicate fragment footprints retire one item without mutating the captured board or counts', () => {
   const placement = { item_index: 0, x: 0, y: 0, width: 2, height: 1 };
   const cells = Array(45).fill('unknown');
@@ -127,6 +172,77 @@ test('duplicate fragment footprints retire one item without mutating the capture
   assert.equal(canCalculate(snapshot), true, 'resolved raw uncertain and item fragments may calculate');
 });
 
+test('recovery reference accepts type-only anchors, respects exclusions and never retires an anchor as a whole item', () => {
+  const excluded = { item_index: 0, x: 0, y: 1, width: 2, height: 1 };
+  const state = ready({ status: 'uncertain', recovery: { excluded_placements: [excluded] } });
+  const input = { cells: [...state.cells], items: structuredClone(state.items), placements: [] };
+  state.review = { input, cells: [...state.cells], tentative: [], placed: [] };
+  input.cells[9] = 'item0';
+  input.cells[20] = 'item1';
+  input.cells[36] = 'item2';
+  state.candidate_constraints = [{ anchor: 9, item_index: 0, placements: [{ x: 0, y: 1, width: 1, height: 2 }] }];
+  assert.equal(projectSolverSnapshot({ ...state, review: null, cells: input.cells }), null,
+    'raw anchors still require a reviewed projection or a located footprint');
+  assert.deepEqual(projectSolverSnapshot(state), {
+    cells: input.cells, items: state.items, candidate_constraints: state.candidate_constraints, excluded_placements: [excluded],
+  });
+  input.cells[9] = 'uncertain';
+  assert.equal(projectSolverSnapshot(state), null);
+  input.cells.fill('unknown');
+  assert.deepEqual(projectSolverSnapshot({ ...state, recovery: undefined, candidate_constraints: [] }),
+    { cells: state.cells, items: state.items, candidate_constraints: [] });
+  const exact = ready({ recovery: state.recovery });
+  assert.deepEqual(projectSolverSnapshot(exact).excluded_placements, [excluded]);
+  assert.equal('excluded_placements' in projectSolverSnapshot(ready()), false);
+  assert.equal('excluded_placements' in projectSolverSnapshot(ready({ recovery: { excluded_placements: [] } })), false);
+});
+
+test('the editor selects a whole solid or tentative item from its unopened end and keeps moves inside the board', () => {
+  const box = { item_index: 1, x: 8, y: 2, width: 1, height: 3 };
+  const state = ready({ partial_placements: [box] });
+  state.cells[26] = 'item1';
+  assert.equal(state.cells[44], 'unknown');
+  assert.deepEqual(placementAt(state, 44), box);
+  assert.equal(placementAt(state, 43), undefined);
+  assert.deepEqual(placementAt({ ...state, review: { tentative: [box], placed: [] } }, 44), box);
+  assert.deepEqual(previewPlacement(state.items[1], 1, 44), box);
+  assert.deepEqual(rotatePlacement(box), { item_index: 1, x: 6, y: 3, width: 3, height: 1 });
+  assert.deepEqual(movePlacement(box, -1, 7), { ...box, x: 0, y: 2 });
+  const wide = previewPlacement({ width: 1, height: 9 }, 0, 0);
+  assert.deepEqual(wide, { x: 0, y: 0, width: 9, height: 1, item_index: 0 });
+  assert.equal(rotatePlacement(wide), wide);
+  assert.equal(previewPlacement({ width: 0, height: 0 }, 0, 0), null);
+});
+
+test('confirming type from an unopened end targets the nearest exposed fragment in the original box only', () => {
+  const box = { item_index: 1, x: 0, y: 0, width: 3, height: 2 };
+  const state = ready({ partial_placements: [box] });
+  state.cells[0] = 'item1';
+  state.cells[3] = 'uncertain'; // closer than column 1, but outside the selected box
+  state.cells[11] = 'uncertain';
+  assert.equal(categoryAnchor(state, 2), 11, 'R1C3 targets the exposed R2C3');
+  assert.equal(categoryAnchor(state, 0), 0);
+  assert.equal(categoryAnchor(state, 4), null, 'an ordinary unopened cell is not a fragment');
+  const review = { tentative: [box], placed: [], cells: [...state.cells] };
+  review.cells[11] = 'unknown';
+  assert.equal(categoryAnchor({ ...state, review }, 2), 0);
+  review.cells[0] = 'unknown';
+  assert.equal(categoryAnchor({ ...state, review }, 2), null);
+  assert.equal(state.cells[2], 'unknown');
+});
+
+test('an edit stays valid on focus loss but not across another reveal, round, session or manual change', () => {
+  const state = ready({ remaining: 45 });
+  const key = editBoardKey(state);
+  assert.equal(editBoardKey({ ...state, status: 'away', revision: 100 }), key);
+  for (const change of [{ session_id: 13 }, { round_epoch: 3 }, { round: '2' }, { remaining: 44 },
+    { finish: [true, false, false] }, { recovery: { marks: [], tracking_remaining: true } },
+    { cells: ['empty', ...state.cells.slice(1)] }, { recovery: { marks: [15] } },
+    { partial_placements: [{ item_index: 0, x: 1, y: 2, width: 2, height: 1 }] }]) {
+    assert.notEqual(editBoardKey({ ...state, ...change }), key);
+  }
+});
+
 test('two distinct footprints of the same item type decrement twice, including a rotated footprint', () => {
   const cells = Array(45).fill('unknown');
   cells[0] = 'uncertain';
@@ -140,6 +256,48 @@ test('two distinct footprints of the same item type decrement twice, including a
   assert.equal(input.items[0].remaining_count, 0);
   assert.deepEqual([0, 1, 22, 31].map((index) => input.cells[index]), Array(4).fill('completed'));
   assert.equal(input.items[1].remaining_count, 1);
+});
+
+test('a captured frame is enough to correct a missing count with no board or valid item cards', () => {
+  const unread = ready({ status: 'uncertain', board: null, confirmed: false, items: [], remaining: null, round: null });
+  assert.equal(canEditParameters(null), false);
+  assert.equal(canEditParameters({ ...unread, captured_at_ms: null }), false);
+  assert.equal(canEditParameters(unread), true);
+  assert.equal(parameterChange({}).action, null);
+  for (const value of [0, 12, 45]) {
+    assert.deepEqual(parameterChange({ remaining: String(value) }).action, { kind: 'parameters', remaining: value });
+  }
+  for (const remaining of ['', ' ', '1.2', '1e1', '46', '-1']) {
+    assert.equal(parameterChange({ remaining }).action, null, remaining);
+  }
+});
+
+test('round corrections keep the native decimal string; incomplete items require counts from 1 to 7', () => {
+  for (const round of ['', '0', '1.5', '3e2', '-1', '10000']) {
+    assert.equal(parameterChange({ round }).action, null, round);
+  }
+  for (const count of ['', '-1', '0', '2.1', '8']) {
+    const invalid = parameterChange({ remaining: '14', finish: { 2: { value: false, count } } });
+    assert.equal(invalid.action, null, count);
+    assert.ok(invalid.error, count);
+  }
+  for (const [round, count] of [['0001', '1'], ['9999', '7']]) {
+    const { action } = parameterChange({
+      round, remaining: '0', finish: { 1: { value: true, count: '5' }, 2: { value: false, count } },
+    });
+    assert.deepEqual(action, {
+      kind: 'parameters', round: String(Number(round)), remaining: 0,
+      finish: [{ index: 1, value: true }, { index: 2, value: false, count: Number(count) }],
+    });
+  }
+});
+
+test('restoring auto clears only the chosen fields, never sends stale counts', () => {
+  assert.deepEqual(parameterChange({ remaining: null }).action, { kind: 'parameters', auto_remaining: true });
+  assert.deepEqual(parameterChange({ round: null, finish: { 0: null, 2: { value: true, count: '' } } }).action, {
+    kind: 'parameters', auto_round: true, finish: [{ index: 0, value: null }, { index: 2, value: true }],
+  });
+  assert.equal(parameterChange({ remaining: undefined, finish: {} }).action, null);
 });
 
 test('already completed Finish items use the HUD count without another decrement', () => {
@@ -272,6 +430,33 @@ test('repeated manual snapshots keep the solver job and completed filter matrix'
   assert.equal(isCurrentResult(version(), repeated), true);
 });
 
+test('only the same validated auto projection reuses a matrix after another reveal', () => {
+  const before = ready({
+    remaining: 44, content_rect_px: [0, 0, 1280, 720],
+    partial_placements: [{ item_index: 0, x: 0, y: 0, width: 2, height: 1 }],
+  });
+  before.cells[0] = 'uncertain';
+  const after = { ...before, revision: 6, remaining: 43, cells: [...before.cells] };
+  after.cells[1] = 'uncertain';
+  const key = (s) => projectionKey(s, projectSolverSnapshot(s));
+  assert.notEqual(key(before), null);
+  assert.equal(key(before), key(after));
+  assert.equal(isCurrentResult(before, after), false);
+  const other = structuredClone(after);
+  other.cells[10] = 'empty';
+  assert.notEqual(key(after), key(other));
+  for (const change of [
+    { status: 'searching' }, { update_mode: 'manual' }, { board: null },
+    { round: null }, { confirmed: false }, { round_epoch: 3 }, { session_id: 14 },
+    { width: 960 }, { content_rect_px: [0, 2, 1280, 720] },
+      { board: { ...after.board, x: after.board.x + 0.01 } },
+    { finish: [false, true, false] }, { card_fingerprints: ['a', 'd', 'c'] },
+    { items: after.items.map((item, i) => i === 0 ? { ...item, remaining_count: 1 } : item) },
+  ]) {
+    assert.notEqual(key(after), key({ ...after, ...change }));
+  }
+});
+
 test('manual jobs do not restart after cancellation or a rejected local edit', () => {
   const snapshot = ready({ update_mode: 'manual' });
   assert.equal(canStartCalculation(snapshot, null), true);
@@ -369,6 +554,20 @@ test('all highest-probability unopened cells are highlighted', () => {
   cells[1] = 'completed';
   assert.deepEqual([...bestCells(probabilities, cells)], [2]);
   assert.deepEqual([...bestCells(Array(45).fill(0), cells)], []);
+});
+
+test('reference maxima exclude reserved, unread and rejected cells and never carry over while updating', () => {
+  const projected = Array(45).fill('unknown');
+  const observed = [...projected];
+  const p = Array(45).fill(.2);
+  for (const i of [5, 14, 23, 32]) projected[i] = 'completed';
+  observed[23] = observed[26] = 'uncertain';
+  p[14] = p[26] = 1;
+  p[24] = p[25] = .769;
+  assert.deepEqual([...bestCells(p, projected, observed, 'reference')], [24, 25]);
+  assert.deepEqual([...bestCells(p, projected, observed, 'updating')], []);
+  assert.deepEqual([...bestCells(p, projected, observed, '')], []);
+  assert.deepEqual([...bestCells(Array(45).fill(0), projected, observed, 'reference')], []);
 });
 
 test('native footprints remain visible across probability filters and never become best cells', () => {

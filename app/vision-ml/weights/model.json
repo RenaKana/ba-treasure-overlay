@@ -1,0 +1,17 @@
+{
+  "parameters": 3499477,
+  "parameters_by_stage": {
+    "reader": 1382441,
+    "compare": 603441,
+    "quality": 14118,
+    "background": 169,
+    "floor": 50897,
+    "guard": 981979,
+    "pose": 466432
+  },
+  "export": {
+    "base_groups": 50000,
+    "guard_parameters": 981979,
+    "pose_parameters": 466432
+  }
+}

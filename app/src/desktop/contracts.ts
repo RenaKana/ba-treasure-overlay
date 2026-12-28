@@ -49,6 +49,17 @@ export interface InferredPlacement extends GridPlacement {
   item_index: number;
 }
 
+/** The per-frame projection includes both solid and dashed footprints. */
+export interface BoardReview {
+  reason: string;
+  cells: CellState[];
+  unread: number[];
+  rejected: number[];
+  placed: InferredPlacement[];
+  tentative: InferredPlacement[];
+  input: { cells: ObservedCell[]; items: ItemSpec[]; placements: InferredPlacement[] } | null;
+}
+
 export interface CaptureVersion {
   session_id: number;
   round_epoch: number;
@@ -65,6 +76,25 @@ export type CellState =
   | 'uncertain';
 
 export type ObservedCell = Exclude<CellState, 'uncertain'>;
+export type FinishCorrection =
+  | { index: number; value: true | null }
+  | { index: number; value: false; count: number };
+export interface ParameterCorrection {
+  kind: 'parameters';
+  remaining?: number;
+  auto_remaining?: true;
+  round?: string;
+  auto_round?: true;
+  finish?: FinishCorrection[];
+}
+
+export type RecoveryAction =
+  | ParameterCorrection
+  | { kind: 'retry' | 'undo' | 'reanalyze' }
+  | { kind: 'place' | 'reject'; index: number; placement: InferredPlacement }
+  | { kind: 'label'; index: number; cell: ObservedCell }
+  | { kind: 'auto'; index: number };
+
 export type UpdateMode = 'manual' | 'auto';
 export type CaptureStatus =
   | 'manual'
@@ -77,6 +107,17 @@ export type CaptureStatus =
   | 'error';
 
 export interface CaptureState extends CaptureVersion {
+  recovery?: {
+    can_undo: boolean;
+    marks: number[];
+    notice: string;
+    edited_items: number[];
+    tracking_remaining?: boolean;
+    manual_round?: boolean;
+    finish_overrides?: [boolean | null, boolean | null, boolean | null];
+    excluded_placements?: InferredPlacement[];
+  };
+  review?: BoardReview;
   status: CaptureStatus;
   update_mode: UpdateMode;
   refreshing: boolean;
@@ -113,6 +154,7 @@ export interface SolverInput {
   items: ItemSpec[];
   cells: ObservedCell[];
   candidate_constraints: PlacementConstraint[];
+  excluded_placements?: InferredPlacement[];
 }
 
 export interface SolverResult {
@@ -133,13 +175,15 @@ export interface SolverResponse extends SolverResult, CaptureVersion {}
 export interface OverlayResult extends CaptureVersion {
   probabilities: number[];
   cells: CellState[];
-  precision: Precision;
+  precision: Precision | 'reference';
   message: string;
   inferred_placements: InferredPlacement[];
   emphasize_best: boolean;
 }
 
 export interface OverlayState extends CaptureVersion {
+  client_board?: Rect | null;
+  review?: BoardReview;
   probabilities: number[];
   cells: CellState[];
   precision: string;

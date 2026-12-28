@@ -1,14 +1,14 @@
-use wasm_solver::{
-    problem::GameState, solver::counter, JsInput, JsItem, JsItemAndPlacement, JsItemSet,
-    JsPlacedItem,
-};
+mod legacy;
 
-fn legacy(width: i32, height: i32) -> JsInput {
-    JsInput {
+use legacy::{LegacyInput, LegacyItem, LegacyItemAndPlacement, LegacyItemSet, LegacyPlacedItem};
+use wasm_solver::{problem::GameState, solver::counter};
+
+fn legacy(width: i32, height: i32) -> LegacyInput {
+    LegacyInput {
         item_and_placement: (0..3)
-            .map(|index| JsItemAndPlacement {
-                item: JsItemSet {
-                    item: JsItem {
+            .map(|index| LegacyItemAndPlacement {
+                item: LegacyItemSet {
+                    item: LegacyItem {
                         width: if index == 0 { width } else { 1 },
                         height: if index == 0 { height } else { 1 },
                         index: index + 1,
@@ -40,8 +40,8 @@ fn legacy_solver_accepts_board_fitting_dimensions_and_rejects_invalid_shapes() {
 #[test]
 fn legacy_completed_rotated_rectangle_stays_inside_board() {
     let mut input = legacy(5, 9);
-    input.item_and_placement[0].placements.push(JsPlacedItem {
-        item: JsItem {
+    input.item_and_placement[0].placements.push(LegacyPlacedItem {
+        item: LegacyItem {
             width: 5,
             height: 9,
             index: 1,
@@ -49,7 +49,6 @@ fn legacy_completed_rotated_rectangle_stays_inside_board() {
         rotated: true,
         row: 1,
         col: 1,
-        id: "full".into(),
     });
     let state = GameState::try_from(input.clone()).unwrap();
     assert_eq!(state.remaining_items[0].count, 0);

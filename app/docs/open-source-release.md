@@ -1,4 +1,6 @@
-# GitHub 开源发布准备
+# GitHub 开源发布准备（2026 年 10 月记录）
+
+下文保留首次准备公开源码时的检查结果，仓库状态、依赖树和构建方式对应当时的版本。当前桌面版请参阅[构建说明](../vision-ml/README.md)、[第三方说明](../../THIRD_PARTY_NOTICES.md)和[更新记录](../../CHANGELOG.md)。
 
 检查日期：2026-10-01（Asia/Shanghai）。本次准备对象是当前桌面版源码，目标为 [RenaKana/ba-treasure-overlay](https://github.com/RenaKana/ba-treasure-overlay) 私有仓库。正式公开和 Windows Release 分发仍需完成下方待办。
 

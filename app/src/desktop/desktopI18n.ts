@@ -1,4 +1,5 @@
 import { useEffect } from 'react';
+import appConfig from '../../src-tauri/tauri.conf.json' with { type: 'json' };
 import { createInstance } from 'i18next';
 import { useTranslation } from 'react-i18next';
 import { isTauri } from '@tauri-apps/api/core';
@@ -20,7 +21,8 @@ function initialLocale(): DesktopLocale {
   return resolveDesktopLocale(stored, languages);
 }
 
-// Explicit instance keeps the upstream web app's translations and detector independent.
+// Use the local desktop catalog without changing the global i18next instance.
+export const desktopVersion = 'v' + appConfig.version;
 export const desktopI18n = createInstance();
 void desktopI18n.init({
   lng: initialLocale(),
@@ -88,7 +90,11 @@ export function useDesktopI18n() {
   useEffect(subscribeToDesktopLocale, []);
   useEffect(() => {
     document.documentElement.lang = locale;
-    const title = `BA ${t('寻宝助手')}`;
+    const label = isTauri() ? getCurrentWindow().label : 'main';
+    // OBS can match the transparent layer by title across launches and UI languages.
+    const title = label === 'main'
+      ? `BA ${t('寻宝助手')} · ${desktopVersion}`
+      : appConfig.app.windows.find((win) => win.label === label)?.title ?? document.title;
     document.title = title;
     if (isTauri() && lastNativeTitle !== title) {
       lastNativeTitle = title;

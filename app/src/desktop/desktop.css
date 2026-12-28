@@ -1,4 +1,7 @@
 :root[data-ba-surface] {
+  --ba-best: #74ffeb;
+  --ba-best-ink: #08213b;
+
   font-family: "Segoe UI", "Microsoft YaHei UI", "Microsoft JhengHei UI", "Yu Gothic UI", sans-serif;
   color: #17334f;
   color-scheme: light;
@@ -372,11 +375,6 @@ html[data-ba-surface] #root {
   opacity: 0.6;
 }
 
-.ba-refresh-button {
-  width: 25px;
-  padding: 4px;
-}
-
 .ba-preview {
   position: relative;
   display: flex;
@@ -557,31 +555,6 @@ html[data-ba-surface] #root {
   white-space: nowrap;
 }
 
-.ba-brushes {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-
-.ba-brush {
-  min-height: 23px;
-  padding: 2px 7px;
-  font-family: inherit;
-  font-size: 10px;
-  font-weight: 400;
-  color: #648095;
-  background: #fff;
-  border: 1px solid #dce6ef;
-  border-radius: 3px;
-  transition: none;
-}
-
-.ba-brush.is-selected {
-  font-weight: 600;
-  outline: 1px solid currentcolor;
-  outline-offset: 0;
-}
-
 .ba-cell-grid {
   display: grid;
   grid-template-columns: repeat(9, 1fr);
@@ -705,17 +678,37 @@ html[data-ba-surface] #root {
 }
 
 .ba-cell.is-best {
-  color: #0c71ac;
-  background: #e5f5ff;
-  border-color: #1688c0;
-  box-shadow: inset 0 0 0 1px #1688c0;
+  font-weight: 700;
+  color: var(--ba-best);
+  background: var(--ba-best-ink);
+  border-color: var(--ba-best-ink);
 }
 
+.ba-cell-grid.is-reference .ba-cell.is-best,
 .ba-cell.is-best.is-emphasized {
-  color: #00354f;
-  background: #a7efff;
-  border-color: #005d83;
-  box-shadow: inset 0 0 0 3px #005d83;
+  position: relative;
+}
+
+.ba-cell.is-best.is-emphasized .ba-cell-probability {
+  font-weight: 800;
+}
+
+.ba-cell-grid.is-reference .ba-cell.is-best::before,
+.ba-cell.is-best.is-emphasized::before {
+  position: absolute;
+  inset: 1px;
+  content: "";
+  border: 1px solid var(--ba-best);
+  border-radius: 2px;
+  pointer-events: none;
+}
+
+.ba-cell-grid.is-reference .ba-cell.is-best::before {
+  border-style: dashed;
+}
+
+.ba-cell-grid.is-reference .ba-cell.is-emphasized::before {
+  border-width: 2px;
 }
 
 .ba-calculation-status {
@@ -896,16 +889,6 @@ html[data-ba-surface] #root {
   border-color: transparent;
 }
 
-.ba-footer {
-  display: flex;
-  justify-content: space-between;
-  gap: 8px;
-  margin-top: auto;
-  padding: 0 2px;
-  font-size: 10px;
-  color: #8299ad;
-}
-
 @keyframes ba-working {
   from { opacity: 0.3; }
   to { opacity: 1; }
@@ -951,10 +934,6 @@ html[data-ba-surface] #root {
     align-items: flex-start;
   }
 
-  .ba-brush {
-    padding: 2px 5px;
-  }
-
   .ba-cell-probability {
     font-size: 9px;
   }
@@ -969,13 +948,9 @@ html[data-ba-surface] #root {
     display: none;
   }
 
-  .ba-footer {
-    flex-wrap: wrap;
-    font-size: 9px;
-  }
 }
 
-/* The native window is fitted to the board and handles click-through. */
+/* The transparent window covers the client; only the board paints pixels. */
 :root[data-ba-surface="overlay"],
 html[data-ba-surface="overlay"] body,
 html[data-ba-surface="overlay"] #root,
@@ -990,10 +965,20 @@ html[data-ba-surface="refresh"] #root {
   background: transparent !important;
 }
 
-.ba-overlay {
+.ba-obs-board {
   position: fixed;
+  container-type: size;
+  pointer-events: none;
+}
+
+.ba-overlay {
+  position: absolute;
   inset: 0;
   overflow: hidden;
+
+  /* All overlay labels share the grid's physical scale. A fixed CSS-pixel
+     minimum can cover a probability or clip the item number at high DPI. */
+  font-size: calc(min(100cqw / 9, 100cqh / 5) * 10 / 46);
   color: #f1fcff;
   background: transparent;
   pointer-events: none;
@@ -1006,6 +991,7 @@ html[data-ba-surface="refresh"] #root {
   grid-template-rows: repeat(5, 1fr);
   width: 100%;
   height: 100%;
+  color: #fff;
 }
 
 .ba-overlay .ba-inference-layer {
@@ -1013,15 +999,16 @@ html[data-ba-surface="refresh"] #root {
 }
 
 .ba-overlay .ba-inferred-placement {
-  border-width: 3px;
+  border-width: min(3px, .25em);
   box-shadow: inset 0 0 0 2px rgb(48 34 10 / 90%), 0 0 0 1px rgb(48 34 10 / 85%);
 }
 
 .ba-overlay .ba-inferred-placement > span {
-  top: 2px;
-  left: 2px;
-  padding: 1px 5px;
-  font-size: clamp(11px, 1.7vw, 15px);
+  top: .12em;
+  left: .12em;
+  max-width: calc(100% - .24em);
+  padding: .08em .25em;
+  font-size: min(15px, 1em);
   line-height: 1.25;
 }
 
@@ -1031,53 +1018,156 @@ html[data-ba-surface="refresh"] #root {
   align-items: center;
   justify-content: center;
   min-width: 0;
-  border: 1px solid transparent;
 }
 
 .ba-overlay-cell span {
   font-family: Bahnschrift, "Segoe UI", sans-serif;
-  font-size: clamp(10px, 2.1vw, 19px);
   font-weight: 700;
   line-height: 1;
-  color: #fff;
-  text-shadow: -1px -1px #183249, 1px -1px #183249, -1px 1px #183249, 1px 1px #183249, 0 1px 3px #0d253b;
+  white-space: nowrap;
+  paint-order: stroke fill;
+  -webkit-text-stroke: .145em #183249;
+  text-shadow: 0 .08em .22em #0d253b;
   font-variant-numeric: tabular-nums;
 }
 
 .ba-overlay-cell.is-best {
-  border-color: #80e5ff;
-  box-shadow: inset 0 0 0 1px rgb(17 59 83 / 65%);
+  color: var(--ba-best);
+}
+
+/* The dark rails on both sides keep the mark distinct on printed and
+   pastel covers. A dashed inner rail means the layout is still tentative. */
+.ba-overlay-cell.is-best::before {
+  position: absolute;
+  inset: .27em;
+  content: "";
+  border: max(1px, .14em) solid var(--ba-best);
+  border-radius: .38em;
+  box-shadow: 0 0 0 .14em var(--ba-best-ink), inset 0 0 0 .1em var(--ba-best-ink);
+}
+
+.ba-overlay-grid.is-reference .is-best::before {
+  border-width: max(2px, .21em);
+  border-style: dashed;
+}
+
+.ba-overlay-grid.is-reference .is-best.is-emphasized::before {
+  --dash: var(--ba-best) 0 .38em, var(--ba-best-ink) .38em .75em;
+  --horizontal: repeating-linear-gradient(90deg, var(--dash));
+  --vertical: repeating-linear-gradient(var(--dash));
+
+  border-color: transparent;
+  background:
+    var(--horizontal) top center, var(--horizontal) bottom center,
+    var(--vertical) left center, var(--vertical) right center;
+  background-origin: border-box;
+  background-repeat: no-repeat;
+  background-size: 100% .2em, 100% .2em, .2em 100%, .2em 100%;
 }
 
 .ba-overlay-cell.is-best span {
-  color: #97ecff;
-}
-
-.ba-overlay-cell.is-best.is-emphasized {
-  background: rgb(83 230 255 / 28%);
-  border: 1px solid #e5fcff;
-  box-shadow: inset 0 0 0 4px #4decff, inset 0 0 0 6px rgb(5 32 48 / 90%);
+  position: relative;
+  font-size: 1.1em;
+  font-weight: 800;
+  -webkit-text-stroke: .19em var(--ba-best-ink);
+  text-shadow: 0 .08em .17em var(--ba-best-ink);
 }
 
 .ba-overlay-cell.is-best.is-emphasized span {
-  font-weight: 800;
-  color: #fff;
+  padding: .25em .18em .22em;
+  font-size: 1.15em;
+  -webkit-text-stroke: 0;
+  text-shadow: none;
+  letter-spacing: -.021em;
+  background: var(--ba-best-ink);
+  border-radius: .32em;
+  box-shadow: 0 0 0 .075em var(--ba-best), 0 0 0 .17em var(--ba-best-ink);
 }
 
-.ba-overlay-status {
+.ba-overlay-cell.is-best.is-emphasized::after {
+  --stroke: linear-gradient(currentcolor 0 0);
+
   position: absolute;
-  top: 3px;
-  left: 5px;
-  max-width: calc(100% - 10px);
-  overflow: hidden;
-  font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
-  font-size: 10px;
-  line-height: 1.3;
-  color: #e3faff;
-  text-overflow: ellipsis;
-  text-shadow: -1px -1px #183249, 1px -1px #183249, -1px 1px #183249, 1px 1px #183249;
-  white-space: nowrap;
+  inset: .21em;
+  content: "";
+  background:
+    var(--stroke) top left, var(--stroke) top left,
+    var(--stroke) top right, var(--stroke) top right,
+    var(--stroke) bottom left, var(--stroke) bottom left,
+    var(--stroke) bottom right, var(--stroke) bottom right;
+  background-repeat: no-repeat;
+  background-size: .98em .28em, .28em .98em;
+  filter: drop-shadow(.09em 0 0 var(--ba-best-ink)) drop-shadow(-.09em 0 0 var(--ba-best-ink))
+    drop-shadow(0 .09em 0 var(--ba-best-ink)) drop-shadow(0 -.09em 0 var(--ba-best-ink));
 }
+
+.ba-overlay-updating {
+  position: absolute;
+  right: .1em;
+  bottom: .08em;
+  z-index: 4;
+  padding: .07em .4em;
+  border-radius: .3em;
+  color: #e8fbff;
+  background: rgb(16 55 76 / 90%);
+  font-size: min(15px, .92em);
+  line-height: 1.12;
+}
+
+.ba-inference-layer.is-tentative .ba-inferred-placement {
+  border-color: #d9b7ff;
+  border-style: dashed;
+  background: rgb(124 67 196 / 12%);
+  box-shadow: inset 0 0 0 1px #39185d, 0 0 0 1px #39185d;
+}
+.ba-inference-layer.is-tentative .ba-inferred-placement > span {
+  color: #fff;
+  background: #53267f;
+}
+.ba-review-layer {
+  z-index: 3;
+}
+.ba-review-mark.is-unread {
+  --mark: #ff933c;
+  --ink: #582200;
+}
+.ba-review-mark.is-rejected {
+  --mark: #d3a0ff;
+  --ink: #431768;
+}
+.ba-review-mark {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  border: 2px solid var(--mark);
+  box-shadow: inset 0 0 0 1px var(--ink), 0 0 0 1px var(--ink);
+  background: color-mix(in srgb, var(--mark) 22%, transparent);
+}
+.ba-review-mark b {
+  display: inline-grid;
+  place-items: center;
+  width: 1.22em;
+  height: 1.22em;
+  font: 800 12px/1 "Segoe UI", sans-serif;
+  border-radius: 2px;
+  text-shadow: none;
+  color: var(--ink);
+  background: var(--mark);
+}
+.ba-review-mark b {
+  position: absolute;
+  bottom: 0;
+  right: 0;
+  box-shadow: 0 0 0 1px var(--ink);
+}
+.ba-frame-board .ba-inference-layer { gap: 0; }
+.ba-frame-board .ba-inferred-placement > span { display: none; }
+.ba-overlay .ba-review-mark {
+  margin: 2px;
+  border-width: clamp(2px, .42cqw, 5px);
+  box-shadow: inset 0 0 0 1px var(--ink), 0 0 0 2px var(--ink);
+}
+.ba-overlay .ba-review-mark b { font-size: clamp(14px, 2.6cqw, 26px); }
 
 .ba-refresh-surface {
   display: flex;

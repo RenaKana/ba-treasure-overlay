@@ -1,11 +1,8 @@
 # Sparse-board visual regression verification
 
-Verified on 2026-09-30 from `app/src-tauri`, using process-local settings:
+Verified on 2026-09-30 from `app/src-tauri` using a local Rust toolchain. With Cargo on your PATH, run:
 
 ```powershell
-$env:CARGO_HOME='D:\Tool\BA扫雷\.tools\cargo'
-$env:RUSTUP_HOME='D:\Tool\BA扫雷\.tools\rustup'
-$env:PATH='D:\Tool\BA扫雷\.tools\cargo\bin;' + $env:PATH
 cargo test --release --test vision_sparse_board --test vision_recognition --test vision_dynamic
 ```
 

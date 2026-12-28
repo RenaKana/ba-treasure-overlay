@@ -205,6 +205,29 @@ fn current_event_nine_item_inventory_is_supported() {
 }
 
 #[test]
+fn sampled_event_board_preserves_hits_and_rejects_an_impossible_layout() {
+    let mut board = input([(3, 2, 2), (3, 1, 5), (2, 1, 2)], 9, 5);
+    for cell in [11, 15, 29] {
+        board.cells[cell] = "empty".into();
+    }
+    board.cells[33] = "item0".into();
+    let partial = solve_observed_native(board.clone());
+    assert_eq!(partial.error, "");
+    assert_eq!(partial.precision, Some("sampled"));
+    assert_eq!(partial.samples, 100_000);
+    assert_eq!(partial.probs[7][33], 1.0);
+    assert_eq!(partial.probs[7][15], 0.0);
+    assert!(partial.probs.iter().flatten().all(|p| p.is_finite() && (0.0..=1.0).contains(p)));
+
+    board.cells.fill("empty".into());
+    board.cells[0] = "item0".into();
+    let impossible = solve_observed_native(board);
+    assert!(impossible.error.starts_with("no_valid_configuration"));
+    assert_eq!(impossible.precision, None);
+    assert!(impossible.probs.is_empty());
+}
+
+#[test]
 fn current_event_inventory_fits_a_complete_and_partial_synthetic_layout() {
     // Inventory comes from the live event; positions are an explicit synthetic
     // fixture, not a claim about an actual game's hidden item placements.

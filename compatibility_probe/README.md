@@ -14,7 +14,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe probe.py --list-windows
 ```
 
-本工作区若已在 `D:\Tool\BA扫雷\.venv` 准备依赖，可直接从工作区根目录运行，省略新建环境：
+如果仓库根目录的 `.venv` 已安装上述依赖，可直接从根目录执行：
 
 ```powershell
 .\.venv\Scripts\python.exe compatibility_probe\probe.py --list-windows

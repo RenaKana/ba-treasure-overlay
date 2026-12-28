@@ -1,158 +1,34 @@
-# シャーレの総決算with連邦生徒会 在庫管理計算機
+# BA 寻宝助手 · 桌面版开发
 
-## Windows 寻宝叠加版
+[下载与使用](../README.md) · [构建与调试](vision-ml/README.md) · [识别与纠错](docs/desktop.md) · [兼容性](docs/pc-compatibility.md)
 
-本工作分支在上游 `dea3ccbabff83060e2afd5f3a9d469c3ae983d04` 上加入 Tauri 2 桌面程序。国服 MuMu 与国际服 Steam PC 已有活动实测；日服仅验证窗口捕获，活动识别仍未验收。保留上游 MIT 许可及原网页入口 `?upstream=1`。桌面版入口、构建步骤与限制见[仓库首页](../README.md)。
+## 从源码运行
 
-- 使用与限制：[桌面使用说明](docs/desktop.md)
-- 验收证据：[桌面验收记录](docs/desktop-acceptance.md)
-- 源码构建：`powershell -File scripts/build-desktop.ps1`；开发调试加 `-Dev`。需要 Node、pnpm、Rust、wasm32 target、wasm-pack 和 Windows C++ build tools。脚本优先使用项目上级 `.tools` 下的本地 Rust，不修改系统 PATH。
-- 检查：`pnpm test:desktop`、`node scripts/check-wasm.mjs`、`node wasm/tests/snapshot-smoke.mjs`、`cargo test --manifest-path wasm/Cargo.toml --release`、`cargo test --manifest-path src-tauri/Cargo.toml --release`。
+先按[构建说明](vision-ml/README.md)安装工具链、前端依赖和 Python 推理依赖。激活虚拟环境后，在 `app` 目录执行：
 
-以下保留原项目说明。
+- `corepack pnpm@10.11.0 desktop:dev`：启动桌面调试窗口。
+- `corepack pnpm@10.11.0 desktop:build`：生成新的 Windows x64 便携包，不覆盖已有目录。
 
-※ English version is available [below](#overview).
+## 桌面版如何工作
 
-## 概要
+- [src/desktop](src/desktop) 是控制窗、概率叠加和手动刷新按钮共用的界面。四种语言的文案随程序打包。
+- [src-tauri](src-tauri) 负责窗口捕获、棋盘与物品栏定位、校正记录和识别结果校验。[vision-ml](vision-ml) 默认用 CPU 识别棋盘，也可启用 DirectML 加速整盘读格。
+- [wasm](wasm) 保留了源自上游的 Rust 代码。识别阶段通过 `wasm_solver::snapshot` 检查候选布局是否可行。目录沿用旧名，这部分直接编译到原生程序中。
+- [exact-odds](exact-odds) 是桌面版的概率求解器，也是唯一随程序分发的 WebAssembly 模块。它统计符合当前读数和手动校正的布局，计算各格概率。
 
-スマートフォン向けゲームアプリ「ブルーアーカイブ」におけるイベント「シャーレの総決算with連邦生徒会」のコンテンツ「在庫管理」を補助するためのツールです。
+## 回归检查
 
-各マスにどの備品がどのくらいの確率で存在するかを計算することができます。
+在 `app` 目录完成构建后执行：
 
-## 公開場所
-
-以下のWebサイトで公開しています。
-
-https://schale-inventory-management.terry-u16.net/
-
-## ローカル実行方法
-
-### 実行環境
-
-以下の環境で動作確認しています。
-
-- Node.js v23.9.0
-- pnpm v10.11.0
-- Rust（Cargo 1.85.0）
-- wasm-pack 0.13.1
-
-### 実行方法
-
-事前にwasmのビルドが必要です。以下のコマンドを実行し、wasmをビルドしてください。
-
-Rustのコードを変更した際には再度ビルドが必要です。
-
-```sh
-cd ./wasm
-cargo install wasm-pack     # wasm-packが未インストールの場合のみ
-wasm-pack build --target web --out-dir ../public/wasm
+```powershell
+corepack pnpm@10.11.0 test:desktop
+node scripts/check-exact-odds.mjs
+cargo test --release --locked --manifest-path wasm/Cargo.toml
+cargo test --release --locked --manifest-path src-tauri/Cargo.toml --features custom-protocol --bin ba-treasure-overlay
 ```
 
-また初回実行時は、プロジェクトのルートディレクトリで以下のコマンドを実行して依存パッケージをインストールしてください。
+部分图像测试需要 Windows OCR。活动切换、识别回放和历史测试的范围见[桌面验收记录](docs/desktop-acceptance.md)。
 
-```sh
-pnpm install
-```
+## 来源与许可
 
-その後、プロジェクトルートで以下のコマンドを実行するとローカルでサーバが立ち上がります。
-
-```sh
-pnpm dev
-```
-
-## 確率計算方法について
-
-### 計算を行う上での仮定
-
-確率計算は以下の仮定の下行っています。
-
-- 備品の配置は、全ての起こりうる配置から一様ランダムに抽選される
-- 備品の配置がパターン化されておらず、抽選されない配置が存在しない
-- 備品の配置はマスのオープン前に全て確定しており、後から変更されない
-
-### 計算方法
-
-配置パターン数の計算にはDPを用いています。元の状態定義は `dp(c, r, i0, i1, i2, w0, w1, w2, w3, w4)` で、これは「マス(r, c)まで見て、備品0, 1, 2をそれぞれi0, i1, i2個配置済みで、0, 1, 2, 3, 4行目がこの先それぞれw0, w1, w2, w3, w4マス先まで埋まっているときの場合の数」を表します。
-
-実装では `GameState::MAX_ITEM_SIZE = 4` 固定（各 `wi` は0..=3）を利用し、`w0..w4` を 2bit x 5行 = 10bit の `w_bits` にエンコードして `dp(c, r, i0, i1, i2, w_bits)` として計算しています（`w_bits = (w0 << 0) | (w1 << 2) | (w2 << 4) | (w3 << 6) | (w4 << 8)`）。
-
-その後、起こりうる全パターンの数が100,000通り以下の場合は全パターンを復元し、それを超える場合はランダムサンプリングを行うことで、各マスに各備品が存在する確率を求めています。ランダムサンプリングを行う際は、上記のDPテーブルを使用して、パターン数に比例した確率でランダムにバックトラックを行うことで効率的なサンプリングを行っています。
-
-処理の詳細は `/wasm/src/solver/counter.rs` をご参照ください。
-
-## ライセンス
-
-MIT License
-
----
-
-## Overview
-
-This tool assists with the "Settlement Task with General Student Council" content in the event "SCHALE Settlement Task with General Student Council" of the mobile game "Blue Archive".
-
-It calculates the probability of each item being present in each cell.
-
-## Website
-
-Available at:
-
-https://schale-inventory-management.terry-u16.net/
-
-## How to Run Locally
-
-### Environment
-
-Tested with the following environment:
-
-- Node.js v23.9.0
-- pnpm v10.11.0
-- Rust (Cargo 1.85.0)
-- wasm-pack 0.13.1
-
-### Usage
-
-You need to build the wasm module first. Run the following commands:
-
-If you modify the Rust code, rebuild is required.
-
-```sh
-cd ./wasm
-cargo install wasm-pack     # Only if wasm-pack is not installed
-wasm-pack build --target web --out-dir ../public/wasm
-```
-
-For the first run, install dependencies in the project root:
-
-```sh
-pnpm install
-```
-
-Then, start the local server from the project root:
-
-```sh
-pnpm dev
-```
-
-## About the Probability Calculation
-
-### Assumptions
-
-The probability calculation is based on the following assumptions:
-
-- Item placement is uniformly random among all possible configurations
-- There are no unselectable or patterned placements
-- All item placements are determined before any cell is opened and do not change afterwards
-
-### Calculation Method
-
-The number of placement patterns is calculated with dynamic programming (DP). The original state definition is `dp(c, r, i0, i1, i2, w0, w1, w2, w3, w4)`, which means the number of ways when scanning up to cell (r, c), having already placed i0, i1, i2 of items 0, 1, 2, and with rows 0-4 already occupied for w0-w4 cells ahead.
-
-In the implementation, `GameState::MAX_ITEM_SIZE = 4` is fixed (so each `wi` is in 0..=3). Therefore, `w0..w4` are encoded into a 10-bit integer (`w_bits`, 2 bits per row), and the DP is computed as `dp(c, r, i0, i1, i2, w_bits)` (`w_bits = (w0 << 0) | (w1 << 2) | (w2 << 4) | (w3 << 6) | (w4 << 8)`).
-
-If the total number of possible patterns is 100,000 or less, all patterns are enumerated. If it exceeds that, random sampling is performed to estimate the probability of each item in each cell. When sampling, the DP table is used to efficiently backtrack in proportion to the number of patterns.
-
-For details, see `/wasm/src/solver/counter.rs`.
-
-## License
-
-MIT License
+本项目基于 [terry-u16/schale-inventory-management](https://github.com/terry-u16/schale-inventory-management) 开发。感谢原作者的开源贡献。保留原作者的版权声明 `Copyright (c) 2024 terry_u16` 和 [MIT 许可证](LICENSE)。其他依赖与素材见[第三方说明](../THIRD_PARTY_NOTICES.md)。

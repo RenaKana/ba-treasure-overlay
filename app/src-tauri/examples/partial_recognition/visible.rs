@@ -1,5 +1,5 @@
 //! Observed foreground is the denominator, including pixels outside a pose's
-//! predicted mask/core. This adds evidence without changing retained scores.
+//! predicted mask/core. Check the opposite direction on measured paper too.
 use super::*;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -28,20 +28,33 @@ pub(super) fn measure_core(
         pixels: 0, low_confidence_pixels: 0,
     };
     let mut loss = 0.0;
+    let mut contradicted = 0.0;
     for y in 0..p.height * MATCH_CELL {
         for x in 0..p.width * MATCH_CELL {
             let cell = (p.y + y / MATCH_CELL) * COLS + p.x + x / MATCH_CELL;
             if cells[cell] == "unknown" { continue; }
             let (core, predicted) = expected(x, y);
             if !core { continue; }
-            let observed = rgb(image, p.x * MATCH_CELL + x, p.y * MATCH_CELL + y);
+            let [r, g, b, alpha] = image.get_pixel(
+                (p.x * MATCH_CELL + x) as u32, (p.y * MATCH_CELL + y) as u32,
+            ).0;
+            let observed = [r, g, b];
             let low_confidence = x % MATCH_CELL < cfg.reliable_border
                 || x % MATCH_CELL >= MATCH_CELL - cfg.reliable_border
                 || y % MATCH_CELL < cfg.reliable_border
                 || y % MATCH_CELL >= MATCH_CELL - cfg.reliable_border
                 || super::super::super::selection_green(observed);
             let weight = if low_confidence { cfg.low_confidence_weight } else { 1.0 };
-            loss += distance(observed, predicted) * weight;
+            let error = distance(observed, predicted);
+            loss += error * weight;
+            // A broad, pale template can match the average color of the
+            // paper while putting its core outside the observed silhouette.
+            // Count only independently masked, reliable, disagreeing pixels.
+            if alpha == 0 && error > super::super::super::floor::PAPER_EDGE
+                && reliable(observed, cfg) && super::super::super::floor::light(observed)
+            {
+                contradicted += weight;
+            }
             result.weight += weight;
             result.pixels += 1;
             result.low_confidence_pixels += usize::from(low_confidence);
@@ -50,7 +63,15 @@ pub(super) fn measure_core(
     if result.weight > 0.0 {
         let error = loss / result.weight;
         result.color_error = Some(error);
-        result.bidirectional_score = Some(error + penalty);
+        // A narrow strip can shift by one sample when rescaled. Require
+        // a full anchor's worth of contrary evidence, not a few edge pixels.
+        // Use the reverse mask's 255-point loss without charging RGB twice.
+        let shape_error = if contradicted >= cfg.min_anchor_pixels as f64 {
+            255.0 * contradicted / result.weight
+        } else {
+            0.0
+        };
+        result.bidirectional_score = Some((error + penalty).max(shape_error));
     }
     result
 }
@@ -146,7 +167,7 @@ pub(super) fn measure(
                 continue;
             }
             let observed = rgb(image, p.x * MATCH_CELL + x, p.y * MATCH_CELL + y);
-            if !reliable(observed, cfg) {
+            if !is_foreground(image, p.x * MATCH_CELL + x, p.y * MATCH_CELL + y, observed, cfg) {
                 continue;
             }
             let border = x % MATCH_CELL < cfg.reliable_border
@@ -276,6 +297,25 @@ mod tests {
     }
     fn close(a: f64, b: f64) {
         assert!((a - b).abs() < 1e-8, "{a} != {b}");
+    }
+
+    #[test]
+    fn paper_only_vetoes_a_contradictory_predicted_core() {
+        let c = candidate(1, 1);
+        let cells = known(&c);
+        let mut image = blank();
+        let cfg = config();
+        for (alpha, predicted, expected) in [
+            (255, [250, 245, 235], 29.0),
+            (0, [250, 245, 235], 255.0),
+            (0, [225, 206, 191], 7.0),
+        ] {
+            pixel(&mut image, &c, 8, 8, [230, 215, 198, alpha]);
+            let score = measure_core(&image, &c, &cells, &cfg, 0., |x, y| {
+                ((x, y) == (8, 8), predicted)
+            });
+            close(score.bidirectional_score.unwrap(), expected);
+        }
     }
 
     #[test]

@@ -1,0 +1,15 @@
+[package]
+name = "exact-odds"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Desktop probability solver for 9x5 treasure boards"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde-wasm-bindgen = "0.6.5"
+wasm-bindgen = "=0.2.92"

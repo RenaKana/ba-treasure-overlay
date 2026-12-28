@@ -1,5 +1,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod ocr;
+mod board_review;
+use board_review::BoardReview;
+mod frame_evidence;
+mod recovery;
+use frame_evidence::FrameChange;
+mod launch_target;
+mod ml_shadow;
+mod preview;
+mod overlay_transition;
+mod obs_capture;
+mod manual_frame;
+mod registration;
 mod vision;
 use vision::cover_reference::{self, CoverSample, SAMPLE_SIZE};
 mod geometry_state;
@@ -8,9 +20,12 @@ mod performance_state;
 use performance_state::{PreviewKey, PreviewThrottle, WindowPresentation, FRAME_INTERVAL_MS};
 
 use base64::Engine;
-use image::{codecs::jpeg::JpegEncoder, RgbaImage};
+#[cfg(test)]
+use image::codecs::jpeg::JpegEncoder;
+use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 use std::{
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
@@ -25,7 +40,7 @@ use windows::Win32::{
     UI::WindowsAndMessaging::{
         GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow,
         SetWindowLongPtrW, ShowWindow, GWL_EXSTYLE, SW_HIDE, SW_SHOWNOACTIVATE, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW,
+        WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
     },
 };
 use windows_capture::{
@@ -41,6 +56,7 @@ use windows_capture::{
 
 type NativeError = Box<dyn std::error::Error + Send + Sync>;
 type Control = CaptureControl<Capturer, NativeError>;
+const FRAME_STALE_MS: u64 = 2500;
 static COVER_TOKENS: AtomicU64 = AtomicU64::new(1);
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -48,7 +64,7 @@ fn now_ms() -> u64 {
         .unwrap_or_default()
         .as_millis() as u64
 }
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 struct Rect {
     x: f64,
     y: f64,
@@ -68,7 +84,7 @@ impl Rect {
         }
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct ItemSpec {
     width: u32,
     height: u32,
@@ -98,6 +114,9 @@ impl Default for Profile {
 }
 #[derive(Clone, Serialize)]
 struct CaptureState {
+    recovery: recovery::View,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    review: Option<BoardReview>,
     session_id: u64,
     round_epoch: u64,
     revision: u64,
@@ -147,6 +166,9 @@ struct OverlayResult {
 }
 #[derive(Clone, PartialEq, Serialize)]
 struct OverlayState {
+    client_board: Option<Rect>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    review: Option<BoardReview>,
     session_id: u64,
     round_epoch: u64,
     revision: u64,
@@ -168,7 +190,58 @@ struct RefreshControlState {
     attention: bool,
     message: String,
 }
+
+struct EarlierFrame {
+    image: RgbaImage,
+    content: [f64; 4],
+    hud: ocr::Hud,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CoverResumeMatch {
+    generation: u64,
+    covered: u64,
+    remaining: u32,
+    counts: [u32; 3],
+}
+
+#[derive(Default)]
+enum ResumeFrame {
+    #[default]
+    None,
+    File(PathBuf),
+    Earlier(EarlierFrame),
+    Opening {
+        seed: Arc<vision::OpenCoverSeed>,
+        round: String,
+        witness: Option<(CoverResumeMatch, Instant)>,
+    },
+}
+
+impl ResumeFrame {
+    fn opening(&self) -> Option<(Arc<vision::OpenCoverSeed>, String)> {
+        match self {
+            Self::Opening { seed, round, .. } => Some((Arc::clone(seed), round.clone())),
+            _ => None,
+        }
+    }
+
+    fn interrupt_confirmation(&mut self) {
+        if let Self::Opening { witness, .. } = self {
+            *witness = None;
+        }
+    }
+}
+
+struct RoundBadges {
+    size: (u32, u32),
+    shapes: Vec<[u32; 2]>,
+    artwork: [Option<String>; 3],
+}
+
 struct Session {
+    activity: vision::activity::Tracker,
+    recovery: recovery::Tracker,
     id: u64,
     round_epoch: u64,
     revision: u64,
@@ -178,14 +251,17 @@ struct Session {
     confirmed: bool,
     profile: Profile,
     items: Vec<ItemSpec>,
-    item_correction: Option<(String, Vec<ItemSpec>)>,
-    card_reading: String,
+    round_badges: Option<RoundBadges>,
     recognizer: Arc<Mutex<vision::Recognizer>>,
+    resume: ResumeFrame,
+    resume_note: Option<String>,
     cover_samples: Vec<CoverSample>,
     cover_candidates: Option<CoverCandidates>,
     cover_selection: Option<CoverCandidates>,
     latest: Option<CaptureState>,
     result: Option<OverlayResult>,
+    transition: Option<overlay_transition::Transition>,
+    checking_pixels: bool,
     calculating: bool,
     pending: String,
     pending_frames: u32,
@@ -196,15 +272,10 @@ struct Session {
     remaining: Option<u32>,
     started_ms: u64,
     last_frame_ms: u64,
-    latencies: Vec<u64>,
-    bootstrap_latencies: Vec<u64>,
-    refresh_bootstrap: bool,
-    last_measured_revision: u64,
     refresh_deadline_ms: Option<u64>,
     full_cover_reads: u32,
     seen_opened: bool,
     analysis_ms: u64,
-    reference_initializing: bool,
     geometry: GeometryState,
     capture: CaptureLifecycle,
     no_frame_error_reported: bool,
@@ -231,14 +302,19 @@ impl Default for Session {
             confirmed: false,
             profile: Profile::default(),
             items: unread_items(),
-            item_correction: None,
-            card_reading: String::new(),
+            activity: Default::default(),
+            recovery: Default::default(),
+            round_badges: None,
             recognizer: Arc::new(Mutex::new(vision::Recognizer::new())),
+            resume: ResumeFrame::None,
+            resume_note: None,
             cover_samples: Vec::new(),
             cover_candidates: None,
             cover_selection: None,
             latest: None,
             result: None,
+            transition: None,
+            checking_pixels: false,
             calculating: false,
             pending: String::new(),
             pending_frames: 0,
@@ -249,15 +325,10 @@ impl Default for Session {
             remaining: None,
             started_ms: 0,
             last_frame_ms: 0,
-            latencies: vec![],
-            bootstrap_latencies: vec![],
-            refresh_bootstrap: true,
-            last_measured_revision: 0,
             refresh_deadline_ms: None,
             full_cover_reads: 0,
             seen_opened: false,
             analysis_ms: 0,
-            reference_initializing: true,
             geometry: GeometryState::default(),
             capture: CaptureLifecycle::default(),
             no_frame_error_reported: false,
@@ -269,12 +340,14 @@ struct AppState {
     session: Mutex<Session>,
     // Explicit, one-use handoff when replacing the executable mid-round.
     // Ordinary launches never load image history or persist inferred state.
-    resume_frame: Mutex<Option<std::path::PathBuf>>,
+    resume_frame: Mutex<Option<PathBuf>>,
     // If both locks are needed, always acquire session before control. Never
     // call native start/stop/join while either lock is held.
     control: Mutex<Option<ActiveControl>>,
     presentation: Mutex<NativePresentation>,
+    previews: Mutex<preview::Frames>,
     quitting: AtomicBool,
+    sampling_manual: AtomicBool,
 }
 #[derive(Default)]
 struct NativePresentation {
@@ -400,7 +473,18 @@ fn hide_window(app: &tauri::AppHandle, label: &str) {
     }
 }
 fn hide_overlay(app: &tauri::AppHandle) {
-    hide_window(app, "overlay");
+    // Keep the source discoverable when OBS takes focus. Clear the actual
+    // pixels so Window Capture cannot freeze the last recommendation.
+    let state = app.state::<AppState>();
+    let mut presentation = state.presentation.lock().unwrap();
+    let Some(last) = presentation.overlay.payload.as_mut() else { return };
+    if !last.visible { return; }
+    last.visible = false;
+    if app.emit_to("overlay", "overlay-state", &*last).is_err() {
+        presentation.overlay.payload = None;
+        drop(presentation);
+        hide_window(app, "overlay");
+    }
 }
 fn refresh_control_state(s: &Session) -> RefreshControlState {
     let refreshing = s.refresh_deadline_ms.is_some() || s.calculating;
@@ -493,6 +577,59 @@ fn refresh_overlay(app: &tauri::AppHandle) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || present_overlay(&handle));
 }
+fn overlay_payload(s: &Session) -> Option<OverlayState> {
+    let snap = s.latest.as_ref()?;
+    if s.result.is_none() {
+        if let Some(buffer) = &s.transition {
+            if let Some(presentation) = buffer.display(s, snap, now_ms()) {
+                return Some(presentation);
+            }
+        }
+    }
+    if (snap.session_id, snap.round_epoch, snap.revision) != (s.id, s.round_epoch, s.revision)
+        || snap.board.is_none() || s.pending_round.is_some()
+        || !matches!(snap.status.as_str(), "ready" | "uncertain" | "waiting_item" | "error")
+    {
+        return None;
+    }
+    let solved = s.result.as_ref().filter(|r| {
+        r.session_id == s.id && r.round_epoch == s.round_epoch && r.revision == s.revision
+            && snap.can_solve() && (r.precision == "reference") == snap.provisional()
+    });
+    let mut payload = OverlayState {
+        client_board: None,
+        session_id: s.id,
+        round_epoch: s.round_epoch,
+        revision: s.revision,
+        review: snap.review.clone(),
+        probabilities: Vec::new(),
+        cells: snap.cells.clone(),
+        precision: String::new(),
+        message: String::new(),
+        visible: true,
+        inferred_placements: snap.drawing_placements().to_vec(),
+        emphasize_best: false,
+    };
+    if let Some(result) = solved {
+        payload.cells = result.cells.clone();
+        payload.probabilities = result.probabilities.clone();
+        payload.precision = result.precision.clone();
+        payload.inferred_placements = result.inferred_placements.clone();
+        payload.emphasize_best = result.emphasize_best;
+        payload.message = result.message.clone();
+    } else if let Some(review) = &snap.review {
+        payload.cells = review.cells.clone();
+        payload.message = "模型预览".into();
+    } else if snap.status == "ready" && !snap.partial_placements.is_empty() {
+        payload.message = "已定位物品占格".into();
+    } else {
+        return None;
+    }
+    if s.profile.update_mode == UpdateMode::Manual {
+        payload.message = format!("手动快照 · {}", payload.message);
+    }
+    Some(payload)
+}
 fn present_overlay(app: &tauri::AppHandle) {
     let state = app.state::<AppState>();
     // Window calls run on the UI thread while the session remains locked. This
@@ -504,54 +641,31 @@ fn present_overlay(app: &tauri::AppHandle) {
     let s = &*guard;
     let valid = s.visible
         && !s.paused
+        && !s.checking_pixels
         && geometry_current(s)
-        && foreground(s.hwnd)
-        && s.latest.as_ref().is_some_and(|c| c.status == "ready")
-        && s.result.as_ref().is_some_and(|r| {
-            r.session_id == s.id && r.round_epoch == s.round_epoch && r.revision == s.revision
-        });
+        && foreground(s.hwnd);
     if !valid {
         hide_overlay(app);
         return;
     }
-    let (Some(result), Some(snap), Some(w)) = (
-        s.result.as_ref(),
+    let (Some(mut payload), Some(snap), Some(w)) = (
+        overlay_payload(s),
         s.latest.as_ref(),
         app.get_webview_window("overlay"),
     ) else {
+        hide_overlay(app);
         return;
     };
     let Some(board) = snap.board else {
         hide_overlay(app);
         return;
     };
-    let bounds = frame_bounds(s.hwnd);
-    let width = (bounds.right - bounds.left) as f64;
-    let height = (bounds.bottom - bounds.top) as f64;
-    let position = (
-        bounds.left + (board.x * width).round() as i32,
-        bounds.top + (board.y * height).round() as i32,
-    );
-    let size = (
-        (board.width * width).round().max(1.0) as u32,
-        (board.height * height).round().max(1.0) as u32,
-    );
-    let payload = OverlayState {
-        session_id: result.session_id,
-        round_epoch: result.round_epoch,
-        revision: result.revision,
-        probabilities: result.probabilities.clone(),
-        cells: result.cells.clone(),
-        precision: result.precision.clone(),
-        message: if guard.profile.update_mode == UpdateMode::Manual {
-            format!("手动快照 · {}", result.message)
-        } else {
-            result.message.clone()
-        },
-        visible: true,
-        inferred_placements: result.inferred_placements.clone(),
-        emphasize_best: result.emphasize_best,
+    let Some(canvas) = obs_capture::canvas(s.hwnd, board) else {
+        hide_overlay(app);
+        return;
     };
+    let (position, size) = (canvas.position, canvas.size);
+    payload.client_board = Some(canvas.board);
     let mut presentation = state.presentation.lock().unwrap();
     let previous = &mut presentation.overlay;
     if previous.position_changed(position)
@@ -580,7 +694,9 @@ fn present_overlay(app: &tauri::AppHandle) {
     }
 }
 fn invalidate(s: &mut Session) {
+    s.transition = None;
     s.result = None;
+    s.checking_pixels = false;
     s.calculating = false;
     s.pending.clear();
     s.pending_frames = 0;
@@ -591,6 +707,8 @@ fn changed_snapshot(s: &mut Session, status: &str, message: &str) -> CaptureStat
     invalidate(s);
     s.refresh_deadline_ms = None;
     let mut snapshot = s.latest.clone().unwrap_or_else(|| CaptureState {
+        recovery: Default::default(),
+        review: None,
         session_id: s.id,
         round_epoch: s.round_epoch,
         revision: s.revision,
@@ -617,19 +735,30 @@ fn changed_snapshot(s: &mut Session, status: &str, message: &str) -> CaptureStat
         finish: [false; 3],
     });
     snapshot.revision = s.revision;
+    snapshot.recovery = s.recovery.view();
+    snapshot.review = None;
     snapshot.round_epoch = s.round_epoch;
     snapshot.status = status.into();
     snapshot.partial_placements.clear();
     snapshot.message = message.into();
-    snapshot.items = s.items.clone();
-    snapshot.confirmed = s.confirmed;
+    // A retry can clone a geometry-only snapshot while the old round is
+    // deliberately still recoverable. Its inventory isn't a current reading.
+    if snapshot.board.is_some() {
+        snapshot.items = s.items.clone();
+        snapshot.confirmed = s.confirmed;
+    } else {
+        snapshot.items = unread_items();
+        snapshot.confirmed = false;
+    }
     snapshot.update_mode = s.profile.update_mode;
     snapshot.refreshing = false;
     s.latest = Some(snapshot.clone());
     snapshot
 }
 fn geometry_changed(s: &mut Session) -> CaptureState {
+    s.activity.interrupt();
     s.cover_candidates = None;
+    s.resume.interrupt_confirmation();
     // Resizing cancels results, not a user-requested refresh or this game round.
     let deadline = s.refresh_deadline_ms.or_else(|| {
         (s.profile.update_mode == UpdateMode::Manual && s.calculating)
@@ -643,9 +772,18 @@ fn geometry_changed(s: &mut Session) -> CaptureState {
     } else {
         ("searching", "窗口或游戏区域变化，等待画面稳定")
     };
+    unlocated_snapshot(s, status, message, deadline)
+}
+
+fn unlocated_snapshot(s: &mut Session, status: &str, message: &str, deadline: Option<u64>) -> CaptureState {
     let mut snapshot = changed_snapshot(s, status, message);
     s.refresh_deadline_ms = deadline;
     snapshot.refreshing = deadline.is_some();
+    snapshot.items = unread_items();
+    snapshot.round = None;
+    snapshot.reference_ready = [false; 3];
+    snapshot.finish = [false; 3];
+    snapshot.card_fingerprints = Default::default();
     snapshot.board = None;
     snapshot.content_rect_px = None;
     snapshot.cells = vec!["uncertain".into(); 45];
@@ -660,6 +798,7 @@ fn geometry_changed(s: &mut Session) -> CaptureState {
     snapshot
 }
 fn settings_changed(s: &mut Session) -> CaptureState {
+    s.resume.interrupt_confirmation();
     if s.profile.update_mode == UpdateMode::Manual {
         changed_snapshot(s, "manual", "设置已保存，点击刷新读取棋盘")
     } else {
@@ -679,17 +818,19 @@ fn begin_manual_refresh(s: &mut Session, now: u64) -> Result<CaptureState, Strin
         return Err("正在刷新，请等待本次完成".into());
     }
     s.paused = false;
+    s.activity.interrupt();
+    s.resume.interrupt_confirmation();
     s.started_ms = now;
-    s.refresh_bootstrap = s.reference_initializing;
+    let previous = overlay_transition::Transition::from_result(s, now);
     let mut snapshot = changed_snapshot(s, "searching", "正在读取当前棋盘");
+    s.transition = previous;
     s.refresh_deadline_ms = Some(now + 15000);
     snapshot.refreshing = true;
     s.latest = Some(snapshot.clone());
     Ok(snapshot)
 }
 fn expire_manual_refresh(s: &mut Session, now: u64) -> Option<CaptureState> {
-    if s.profile.update_mode == UpdateMode::Manual
-        && s.refresh_deadline_ms
+    if s.refresh_deadline_ms
             .is_some_and(|deadline| now >= deadline)
     {
         Some(changed_snapshot(
@@ -713,6 +854,8 @@ fn missing_frame_snapshot(s: &mut Session, now: u64) -> Option<CaptureState> {
     s.no_frame_error_reported = true;
     invalidate(s);
     let snap = CaptureState {
+        recovery: s.recovery.view(),
+        review: None,
         session_id: s.id,
         round_epoch: s.round_epoch,
         revision: s.revision,
@@ -756,7 +899,10 @@ fn saved_profile(app: &tauri::AppHandle) -> Profile {
         .and_then(|p| std::fs::read(p.join("profile.json")).ok())
         .and_then(|b| serde_json::from_slice::<Profile>(&b).ok())
         .filter(|p| p.board.is_none_or(valid_rect))
-        .unwrap_or_default()
+        .unwrap_or_else(|| Profile {
+            update_mode: UpdateMode::Auto,
+            ..Profile::default()
+        })
 }
 
 #[derive(Clone)]
@@ -766,7 +912,6 @@ struct CoverCandidates {
     generation: u64,
     round_epoch: u64,
     samples: Vec<CoverSample>,
-    images: Vec<String>,
 }
 #[derive(Serialize)]
 struct CoverSelection {
@@ -841,7 +986,7 @@ fn freeze_cover_selection(s: &mut Session) -> Result<CoverSelection, String> {
         .clone();
     let response = CoverSelection {
         token: candidate.token,
-        images: candidate.images.clone(),
+        images: cover_images(&candidate.samples)?,
     };
     s.cover_selection = Some(candidate);
     Ok(response)
@@ -907,10 +1052,11 @@ fn selected_cover_samples(
 }
 fn replace_cover_samples(s: &mut Session, samples: Vec<CoverSample>) {
     s.recognizer = Arc::new(Mutex::new(vision::Recognizer::with_cover_samples(&samples)));
+    s.resume = ResumeFrame::None;
+    s.resume_note = None;
     s.cover_samples = samples;
     s.cover_selection = None;
     s.cover_candidates = None;
-    s.reference_initializing = true;
 }
 fn cover_selection_finished(s: &mut Session, message: &str) -> CaptureState {
     let status = if s.paused { "paused" } else if s.profile.update_mode == UpdateMode::Manual { "manual" } else { "searching" };
@@ -1065,7 +1211,11 @@ fn project_partial_board(
         .all(|c| matches!(c.as_str(), "unknown" | "empty" | "completed"))
         .then_some((projected, inventory))
 }
-fn item_reading_error(items: &[ItemSpec], count_errors: Option<&[Option<String>; 3]>) -> String {
+fn item_reading_error(
+    items: &[ItemSpec],
+    count_errors: Option<&[Option<String>; 3]>,
+    mode: UpdateMode,
+) -> String {
     if items.len() != 3 {
         return "未读全三张物品卡片，请刷新或校正".into();
     }
@@ -1091,7 +1241,9 @@ fn item_reading_error(items: &[ItemSpec], count_errors: Option<&[Option<String>;
                 .and_then(Option::as_deref)
                 .map(|reason| format!("物品 {} 的数量识别失败：{reason}", index + 1))
         }).collect::<Vec<_>>();
-        errors.push(format!("未读到物品 {counts} 的剩余件数"));
+        if details.len() < items.iter().filter(|i| i.remaining_count < 0).count() {
+            errors.push(format!("未读到物品 {counts} 的剩余件数"));
+        }
         errors.extend(details);
     }
     let large = slots(|i| i.width > 0 && i.height > 0 && !item_fits_board(i.width, i.height));
@@ -1105,7 +1257,12 @@ fn item_reading_error(items: &[ItemSpec], count_errors: Option<&[Option<String>;
     if errors.is_empty() {
         errors.push("物品总占格数超过 45 格".into());
     }
-    format!("{}，请刷新或校正", errors.join("；"))
+    let advice = if mode == UpdateMode::Auto && (!counts.is_empty() || !sizes.is_empty()) {
+        "画面变化后自动重试"
+    } else {
+        "请刷新或校正"
+    };
+    format!("{}，{advice}", errors.join("；"))
 }
 fn valid_rect(r: Rect) -> bool {
     r.array().iter().all(|v| v.is_finite())
@@ -1141,8 +1298,11 @@ fn end_capture(app: &tauri::AppHandle) {
         s.id += 1;
         s.hwnd = 0;
         s.result = None;
+        s.resume = ResumeFrame::None;
+        s.resume_note = None;
         s.cover_candidates = None;
         s.cover_selection = None;
+        state.previews.lock().unwrap().clear();
         // Detach atomically with invalidation; a late worker cannot take the
         // control of a subsequent user connection.
         state.control.lock().unwrap().take()
@@ -1158,22 +1318,21 @@ fn stop_capture(app: tauri::AppHandle) {
     end_capture(&app)
 }
 
-fn create_native_capture(app: &tauri::AppHandle, ticket: CaptureTicket) -> Result<Control, String> {
-    let settings = Settings::new(
-        Window::from_raw_hwnd(ticket.hwnd as *mut _),
+fn capture_settings<T>(hwnd: i64, flags: T) -> Settings<T, Window> {
+    Settings::new(
+        Window::from_raw_hwnd(hwnd as *mut _),
         CursorCaptureSettings::WithoutCursor,
         DrawBorderSettings::Default,
         SecondaryWindowSettings::Default,
         MinimumUpdateIntervalSettings::Default,
         DirtyRegionSettings::Default,
         ColorFormat::Rgba8,
-        (
-            app.clone(),
-            ticket.session_id,
-            ticket.generation,
-            ticket.hwnd,
-        ),
-    );
+        flags,
+    )
+}
+
+fn create_native_capture(app: &tauri::AppHandle, ticket: CaptureTicket) -> Result<Control, String> {
+    let settings = capture_settings(ticket.hwnd, (app.clone(), ticket.session_id, ticket.generation, ticket.hwnd));
     Capturer::start_free_threaded(settings).map_err(|e| format!("WGC 捕获失败：{e}"))
 }
 
@@ -1217,7 +1376,11 @@ fn install_native_capture(app: &tauri::AppHandle, ticket: CaptureTicket, control
 }
 
 #[tauri::command]
-fn start_capture(app: tauri::AppHandle, hwnd: i64) -> Result<u64, String> {
+fn start_capture(
+    app: tauri::AppHandle,
+    hwnd: i64,
+    refresh_on_connect: Option<bool>,
+) -> Result<u64, String> {
     if !unsafe { IsWindow(Some(HWND(hwnd as *mut _))).as_bool() } {
         return Err("目标窗口已关闭，请刷新窗口列表".into());
     }
@@ -1236,6 +1399,7 @@ fn start_capture(app: tauri::AppHandle, hwnd: i64) -> Result<u64, String> {
             recognizer: Arc::new(Mutex::new(vision::Recognizer::with_cover_samples(
                 &cover_samples,
             ))),
+            resume: take_launch_resume(&state),
             cover_samples,
             capture: CaptureLifecycle::new(window, now_ms()),
             ..Session::default()
@@ -1265,6 +1429,7 @@ fn start_capture(app: tauri::AppHandle, hwnd: i64) -> Result<u64, String> {
         let mut s = state.session.lock().unwrap();
         if ticket.current(&s) {
             s.hwnd = 0;
+            s.resume = ResumeFrame::None;
         }
         release_capture_worker(&mut s, ticket);
         error
@@ -1273,8 +1438,8 @@ fn start_capture(app: tauri::AppHandle, hwnd: i64) -> Result<u64, String> {
     let snapshot = {
         let mut s = state.session.lock().unwrap();
         release_capture_worker(&mut s, ticket);
-        if installed && ticket.current(&s) && s.profile.update_mode == UpdateMode::Manual {
-            Some(changed_snapshot(&mut s, "manual", "点击刷新读取当前棋盘"))
+        if installed && ticket.current(&s) {
+            manual_connection_snapshot(&mut s, refresh_on_connect, now_ms())
         } else {
             None
         }
@@ -1283,6 +1448,27 @@ fn start_capture(app: tauri::AppHandle, hwnd: i64) -> Result<u64, String> {
         let _ = app.emit_to("main", "capture-state", snapshot);
     }
     Ok(ticket.session_id)
+}
+
+fn manual_connection_snapshot(
+    s: &mut Session,
+    refresh_on_connect: Option<bool>,
+    now: u64,
+) -> Option<CaptureState> {
+    if s.profile.update_mode != UpdateMode::Manual {
+        return None;
+    }
+    if refresh_on_connect == Some(true) {
+        // A successful connection stays established if another request is
+        // already in progress; never replace that request or its deadline.
+        begin_manual_refresh(s, now).ok()
+    } else {
+        Some(changed_snapshot(s, "manual", "点击刷新读取当前棋盘"))
+    }
+}
+
+fn take_launch_resume(state: &AppState) -> ResumeFrame {
+    state.resume_frame.lock().unwrap().take().map_or(ResumeFrame::None, ResumeFrame::File)
 }
 
 fn capture_failure(
@@ -1301,6 +1487,7 @@ fn capture_failure(
     if !s.capture.fail(ticket.generation) {
         return None;
     }
+    s.resume = ResumeFrame::None;
     // A terminal failure finishes an explicit refresh with this error;
     // successful rebinds never change its original deadline.
     Some(changed_snapshot(
@@ -1426,7 +1613,6 @@ fn set_update_mode(
 #[tauri::command]
 fn refresh_capture(
     app: tauri::AppHandle,
-    window: tauri::WebviewWindow,
     expected_session: u64,
     expected_round_epoch: u64,
     expected_revision: u64,
@@ -1445,20 +1631,8 @@ fn refresh_capture(
         {
             return Err("请先恢复游戏窗口，再点击刷新".into());
         }
-        let snapshot = begin_manual_refresh(&mut s, now_ms())?;
-        if std::env::var_os("BA_CAPTURE_TRACE").is_some() {
-            eprintln!(
-                "{}",
-                serde_json::json!({
-                    "event":"manual-refresh", "at_ms":now_ms(), "source":window.label(),
-                    "session_id":s.id, "revision":s.revision, "target_hwnd":s.hwnd,
-                    "foreground_hwnd":unsafe { GetForegroundWindow().0 as i64 }
-                })
-            );
-        }
-        snapshot
+        begin_manual_refresh(&mut s, now_ms())?
     };
-    hide_overlay(&app);
     let _ = app.emit_to("main", "capture-state", snapshot);
     refresh_overlay(&app);
     Ok(())
@@ -1489,6 +1663,7 @@ fn clear_overlay(app: tauri::AppHandle) {
         let state = app.state::<AppState>();
         let mut s = state.session.lock().unwrap();
         s.result = None;
+        s.transition = None;
         s.calculating = false;
     }
     hide_overlay(&app);
@@ -1505,7 +1680,7 @@ fn solver_started(
         let state = app.state::<AppState>();
         let mut s = state.session.lock().unwrap();
         require_version(&s, session_id, round_epoch, revision)?;
-        if s.latest.as_ref().is_none_or(|c| c.status != "ready") {
+        if s.latest.as_ref().is_none_or(|c| !c.can_solve()) {
             return Err("棋盘尚未就绪".into());
         }
         s.calculating = true;
@@ -1564,7 +1739,6 @@ fn calibrate(
         )));
         s.cover_candidates = None;
         s.cover_selection = None;
-        s.reference_initializing = true;
         let snapshot = settings_changed(&mut s);
         (s.profile.clone(), snapshot)
     };
@@ -1596,10 +1770,10 @@ fn confirm_items(
             expected_round_epoch,
             expected_revision,
         )?;
-        s.item_correction = Some((s.card_reading.clone(), items.clone()));
+        recovery::edit_cards(&mut s, &items);
         s.items = items;
         s.confirmed = true;
-        let snapshot = settings_changed(&mut s);
+        let snapshot = recovery::request(&mut s);
         (s.profile.clone(), snapshot)
     };
     save_profile(&app, &profile);
@@ -1607,66 +1781,23 @@ fn confirm_items(
     let _ = app.emit_to("main", "capture-state", snapshot);
     Ok(())
 }
-#[tauri::command]
-async fn correct_cell(
-    app: tauri::AppHandle,
-    index: usize,
-    cell: String,
-    expected_session: u64,
-    expected_round_epoch: u64,
-    expected_revision: u64,
-) -> Result<(), String> {
-    let work_app = app.clone();
-    let snapshot = tauri::async_runtime::spawn_blocking(move || -> Result<CaptureState, String> {
-        let state = work_app.state::<AppState>();
-        let recognizer = {
-            let s = state.session.lock().unwrap();
-            require_version(
-                &s,
-                expected_session,
-                expected_round_epoch,
-                expected_revision,
-            )?;
-            Arc::clone(&s.recognizer)
-        };
-        let mut recognizer = recognizer.lock().unwrap();
-        let mut s = state.session.lock().unwrap();
-        require_version(
-            &s,
-            expected_session,
-            expected_round_epoch,
-            expected_revision,
-        )?;
-        recognizer.correct(index, &cell)?;
-        if let Some(latest) = s.latest.as_mut() {
-            if let Some(observed) = latest.cells.get_mut(index) {
-                *observed = cell;
-            }
-        }
-        Ok(settings_changed(&mut s))
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-    hide_overlay(&app);
-    let _ = app.emit_to("main", "capture-state", snapshot);
-    Ok(())
-}
 fn clear_round(s: &mut Session) {
+    s.activity = Default::default();
+    s.recovery = Default::default();
     s.round_epoch += 1;
     s.recognizer = Arc::new(Mutex::new(vision::Recognizer::with_cover_samples(
         &s.cover_samples,
     )));
+    s.resume = ResumeFrame::None;
+    s.resume_note = None;
     s.cover_candidates = None;
     s.cover_selection = None;
     s.items = unread_items();
-    s.item_correction = None;
-    s.card_reading.clear();
+    s.round_badges = None;
     s.confirmed = false;
     s.remaining = None;
     s.seen_opened = false;
     s.full_cover_reads = 0;
-    s.reference_initializing = true;
-    s.refresh_bootstrap = true;
     s.latest = None;
     invalidate(s);
 }
@@ -1715,20 +1846,163 @@ fn full_cover_observed(analysis: &vision::Analysis, remaining: Option<u32>) -> b
         && (analysis.fresh_initial_grid
             || (analysis.present && analysis.cells.iter().all(|c| c == "unknown")))
 }
+// Both live capture and same-round image replay must pass the same stability,
+// observed-cell count, inventory and partial-placement checks before solving.
+fn assess_observation(
+    s: &mut Session,
+    analysis: &vision::Analysis,
+    hud: &ocr::Hud,
+    partial_placements: &[InferredPlacement],
+    partial_resolved: bool,
+    review: Option<&BoardReview>,
+    (width, height): (u32, u32),
+    observed_ms: u64,
+) -> (&'static str, String) {
+    let manual = s.profile.update_mode == UpdateMode::Manual || s.refresh_deadline_ms.is_some();
+    if analysis.present && hud.remaining.is_some_and(|n| n < 45) {
+        s.seen_opened = true;
+    }
+    // Confirm the actual proposed rectangles as well as raw observations.
+    // A first-frame preview never counts as its own second observation.
+    let candidate = format!(
+        "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{partial_resolved}|{width}x{height}|{:?}|{:?}|{:?}|{:?}|{}|{review:?}",
+        analysis.cells,
+        s.items,
+        hud.remaining,
+        hud.round,
+        analysis.completed_objects,
+        analysis.candidate_constraints,
+        partial_placements,
+        analysis.board,
+        analysis.card_fingerprints,
+        analysis.finish,
+        hud.counts,
+        analysis.present
+    );
+    if s.pending != candidate {
+        s.pending = candidate;
+        s.pending_frames = 1;
+        if !manual {
+            s.started_ms = observed_ms;
+        }
+    } else {
+        s.pending_frames = s.pending_frames.saturating_add(1);
+    }
+    let opened = analysis
+        .cells
+        .iter()
+        .filter(|c| c.as_str() != "unknown")
+        .count() as u32;
+    let (mut status, mut message) = if !analysis.present {
+        ("uncertain", analysis.message.clone())
+    } else if !s.confirmed {
+        (
+            "uncertain",
+            item_reading_error(&s.items, Some(&hud.count_errors), s.profile.update_mode),
+        )
+    } else if s.pending_round.is_some() {
+        ("uncertain", "正在确认轮次，暂停推荐".into())
+    } else if hud.remaining.is_none() {
+        ("uncertain", "未读到剩余格数，等待清晰画面".into())
+    } else if analysis
+            .finish
+            .iter()
+            .zip(hud.counts)
+            .enumerate().any(|(i, (&finished, count))| finished && count.is_some_and(|n| n > 0) && !s.recovery.count_edited(i))
+    {
+        ("uncertain", "物品完成标记与数量不一致，等待画面稳定".into())
+    } else if !partial_resolved
+        && awaiting_item_completion(&analysis.cells, hud.remaining)
+    {
+        (
+            "waiting_item",
+            if manual {
+                "物品位置待确认，已暂停推荐。画面变化后点击刷新".into()
+            } else {
+                "物品位置待确认，已暂停推荐。画面变化后自动重试".into()
+            },
+        )
+    } else if !partial_resolved {
+        (
+            "uncertain",
+            if analysis.manual_cover_mismatch {
+                "未翻开样本不匹配，请检查画面或更新样本".into()
+            } else {
+                "有格子待确认，请在预览中校正".into()
+            },
+        )
+    } else if opened != 45 - hud.remaining.unwrap() {
+        ("uncertain", "翻格数量与画面尚未一致".into())
+    } else if s.remaining.is_some_and(|n| hud.remaining.unwrap() > n)
+        && !(s.recovery.check_count && s.pending_frames >= 2 && hud.round.is_some() && hud.round == s.round)
+    {
+        ("uncertain", "剩余格数与本轮记录冲突，请重新识别".into())
+    } else if s.pending_frames < 2 {
+        ("searching", "等待画面稳定".into())
+    } else {
+        ("ready", "棋盘已同步".into())
+    };
+    if manual {
+        if s.refresh_deadline_ms.is_some_and(|d| now_ms() >= d) {
+            s.refresh_deadline_ms = None;
+            status = "error";
+            message = "画面未能稳定，请等动画结束后重新刷新".into();
+        } else if s.pending_frames >= 2 && s.pending_round.is_none() && s.full_cover_reads == 0 {
+            s.refresh_deadline_ms = None;
+            if status == "ready" {
+                message = "手动快照已更新；翻格后请再次刷新".into();
+            }
+        }
+    }
+    if status == "ready" {
+        s.remaining = hud.remaining;
+        if opened > 0 {
+            s.seen_opened = true;
+        }
+    }
+    (status, message)
+}
+
+// Only a stable, directly observed, uncorrected row establishes a reference.
+// Never feed restored dimensions back as measurements from the new raster.
+fn remember_badges(s: &mut Session, a: &vision::Analysis, hud: &ocr::Hud, size: (u32, u32)) {
+    if !s.recovery.card_edits() && hud.round.is_some() && hud.round == s.round {
+        s.round_badges = Some(RoundBadges {
+            size,
+            shapes: a.shapes.clone(),
+            artwork: a.card_fingerprints.clone(),
+        });
+    }
+}
+
+// On a resize, restore a single absent measurement only when its actual
+// artwork still matches and the other observed slots agree. Neither counts
+// nor Finish state are carried over. Do not override a new measured shape.
+fn reuse_round_badge(s: &Session, a: &mut vision::Analysis, hud: &ocr::Hud, size: (u32, u32)) {
+    let Some(saved) = &s.round_badges else { return };
+    if size == saved.size || !a.present || s.pending_round.is_some() || s.recovery.card_edits()
+        || hud.round.is_none() || hud.round != s.round
+        || !hud.remaining.zip(s.remaining).is_some_and(|(new, old)| new <= old)
+        || a.shapes.iter().filter(|shape| **shape == [0, 0]).count() != 1
+        || a.shapes.iter().zip(&saved.shapes).any(|(now, old)| *now != [0, 0] && now != old)
+    {
+        return;
+    }
+    for (i, shape) in a.shapes.iter_mut().enumerate() {
+        if *shape == [0, 0] && a.card_fingerprints[i].is_some()
+            && a.card_fingerprints[i] == saved.artwork[i]
+        {
+            *shape = saved.shapes[i];
+        }
+    }
+}
+
 fn update_card_items(
     s: &mut Session,
     shapes: &[[u32; 2]],
     counts: [Option<u32>; 3],
     finish: [bool; 3],
 ) {
-    let signature = format!("{shapes:?}|{counts:?}|{finish:?}");
-    if s.item_correction
-        .as_ref()
-        .is_some_and(|(raw, _)| raw != &signature)
-    {
-        s.item_correction = None;
-    }
-    s.card_reading = signature;
     s.items = (0..3)
         .map(|i| {
             let shape = shapes.get(i).copied().unwrap_or([0, 0]);
@@ -1743,9 +2017,7 @@ fn update_card_items(
             }
         })
         .collect();
-    if let Some((_, items)) = &s.item_correction {
-        s.items = items.clone();
-    }
+    s.recovery.apply_cards(&mut s.items, finish);
     s.confirmed = valid_items(&s.items);
 }
 fn require_version(s: &Session, id: u64, round_epoch: u64, revision: u64) -> Result<(), String> {
@@ -1756,24 +2028,21 @@ fn require_version(s: &Session, id: u64, round_epoch: u64, revision: u64) -> Res
     }
 }
 #[tauri::command]
-fn reset_round(app: tauri::AppHandle) {
+fn reset_round(app: tauri::AppHandle, expected_session: u64, expected_round_epoch: u64,
+               expected_revision: u64) -> Result<(), String> {
     let state = app.state::<AppState>();
     let snapshot = {
         let mut s = state.session.lock().unwrap();
+        require_version(&s, expected_session, expected_round_epoch, expected_revision)?;
         clear_round(&mut s);
         s.round = None;
         s.pending_round = None;
         s.round_reads = 0;
-        s.remaining = None;
-        if let Some(latest) = s.latest.as_mut() {
-            latest.cells = vec!["uncertain".into(); 45];
-            latest.remaining = None;
-            latest.round = None;
-        }
-        settings_changed(&mut s)
+        recovery::request(&mut s)
     };
     hide_overlay(&app);
     let _ = app.emit_to("main", "capture-state", snapshot);
+    Ok(())
 }
 #[tauri::command]
 fn render_overlay(app: tauri::AppHandle, result: OverlayResult) -> Result<(), String> {
@@ -1784,20 +2053,18 @@ fn render_overlay(app: tauri::AppHandle, result: OverlayResult) -> Result<(), St
             || !geometry_current(&s)
             || result.round_epoch != s.round_epoch
             || result.revision != s.revision
-            || s.latest.as_ref().is_none_or(|c| c.status != "ready")
+            || s.latest.as_ref().is_none_or(|c| !c.can_solve() || c.provisional() != (result.precision == "reference"))
         {
             return Err("计算结果已过期".into());
         }
         let latest = s.latest.as_ref().unwrap();
         let mut expected_placements = Vec::new();
-        for placement in &latest.partial_placements {
+        for placement in latest.drawing_placements() {
             if !expected_placements.contains(placement) {
                 expected_placements.push(placement.clone());
             }
         }
-        let projected =
-            project_partial_board(&latest.cells, &latest.items, &latest.partial_placements)
-                .ok_or("局部物品占格与棋盘不一致")?;
+        let projected = latest.projection().ok_or("局部物品占格与棋盘不一致")?;
         if result.probabilities.len() != 45
             || result.cells.len() != 45
             || result
@@ -1810,11 +2077,13 @@ fn render_overlay(app: tauri::AppHandle, result: OverlayResult) -> Result<(), St
                 .cells
                 .iter()
                 .zip(&result.probabilities)
-                .any(|(cell, probability)| cell != "unknown" && *probability != 0.0)
+                .any(|(cell, probability)| cell != "unknown" && *probability != 0.0
+                    && !(latest.provisional() && matches!(cell.as_str(), "item0" | "item1" | "item2")))
         {
             return Err("概率或棋盘数据不一致".into());
         }
         s.result = Some(result);
+        s.transition = None;
         s.calculating = false;
     }
     refresh_overlay(&app);
@@ -1834,95 +2103,94 @@ fn solver_failed(
         if require_version(&s, session_id, round_epoch, revision).is_err() {
             return;
         }
-        changed_snapshot(
+        s.recovery.forget_failed_solve();
+        let previous = s.latest.as_ref().and_then(|c| c.review.clone());
+        let mut snapshot = changed_snapshot(
             &mut s,
             "error",
             &format!("计算失败：{message}；可校正或重试"),
-        )
+        );
+        snapshot.review = previous.map(|mut review| {
+            review.input = None;
+            review
+        });
+        s.latest = Some(snapshot.clone());
+        snapshot
     };
     let _ = app.emit_to("main", "capture-state", snapshot);
     refresh_overlay(&app);
 }
 #[tauri::command]
 fn overlay_painted(app: tauri::AppHandle, session_id: u64, round_epoch: u64, revision: u64) {
-    let state = app.state::<AppState>();
-    let diagnostics = {
-        let mut s = state.session.lock().unwrap();
-        if session_id != s.id
-            || round_epoch != s.round_epoch
-            || revision != s.revision
-            || !s.visible
-            || !foreground(s.hwnd)
-            || !geometry_current(&s)
-            || s.result.is_none()
-            || s.latest.as_ref().is_none_or(|c| c.status != "ready")
-        {
-            return;
-        }
-        if s.last_measured_revision != revision {
-            let elapsed = now_ms().saturating_sub(s.started_ms);
-            let bootstrap = s.refresh_bootstrap;
-            let samples = if bootstrap {
-                &mut s.bootstrap_latencies
-            } else {
-                &mut s.latencies
-            };
-            samples.push(elapsed);
-            if samples.len() > 100 {
-                samples.remove(0);
-            }
-            s.last_measured_revision = s.revision;
-        }
-        let mut ordered = s.latencies.clone();
-        ordered.sort_unstable();
-        let p95 = ordered
-            .get((ordered.len() * 95).div_ceil(100).saturating_sub(1))
-            .copied();
-        serde_json::json!({"backend":"Windows.Graphics.Capture","session_id":s.id,"capture_generation":s.capture.generation,"revision":s.revision,"round_epoch":s.round_epoch,"analysis_ms":s.analysis_ms,"update_mode":s.profile.update_mode,"measurement":"manual: refresh request to paint; auto: first changed frame to paint; includes focus waiting when game is not foreground","bootstrap_to_paint_ms":s.bootstrap_latencies,"observed_to_paint_ms":s.latencies,"p95_ms":p95,"sample_count":ordered.len(),"round":s.round,"remaining":s.remaining,"cells":s.latest.as_ref().map(|c|&c.cells),"items":s.items,"frame_size":s.geometry.frame_size,"window_geometry":s.geometry.window,"content_rect_px":s.latest.as_ref().and_then(|c|c.content_rect_px),"geometry_stable":s.geometry.ready(),"true_exclusive_fullscreen_verified":false})
-    };
-    if let Ok(dir) = app.path().app_data_dir() {
-        let _ = std::fs::write(
-            dir.join("session-diagnostics.json"),
-            serde_json::to_vec_pretty(&diagnostics).unwrap(),
-        );
-    }
+    // Preserve the WebView paint acknowledgement without recording frame history.
+    let _ = (app, session_id, round_epoch, revision);
 }
 
-fn record_capture_diagnostics(
-    app: &tauri::AppHandle,
-    s: &Session,
-    snap: &CaptureState,
-    stage: &str,
-) {
-    let data = serde_json::json!({
-        "at_ms": now_ms(), "session_id": s.id, "capture_generation": s.capture.generation,
-        "capture_pending": s.capture.pending, "capture_rebuilding": s.capture.rebuilding,
-        "capture_failed": s.capture.failed, "round_epoch": s.round_epoch,
-        "revision": s.revision, "status": snap.status, "message": snap.message,
-        "frame_size": [snap.width, snap.height], "window_geometry": s.geometry.window,
-        "content_rect_px": snap.content_rect_px, "geometry_stable": s.geometry.ready(),
-        "failure_stage": if snap.status == "ready" { None } else { Some(stage) },
-        "board": snap.board, "remaining": snap.remaining, "items": snap.items,
-        "update_mode": snap.update_mode, "analysis_ms": s.analysis_ms,
-    });
-    if let Ok(dir) = app.path().app_data_dir() {
-        let _ = std::fs::write(
-            dir.join("capture-diagnostics.json"),
-            serde_json::to_vec_pretty(&data).unwrap(),
-        );
+// An unchanged image may suppress work only *after* the state machine
+// has seen the requisite independent captures. Never freeze a pending
+// round, reference import, first observation or manual refresh.
+fn stable_inputs(s: &Session, snap: &CaptureState, stage: &str) -> bool {
+    if s.profile.update_mode != UpdateMode::Auto
+        || s.paused
+        || s.cover_selection.is_some()
+        || s.pending_round.is_some()
+        || s.full_cover_reads != 0
+        || !matches!(s.resume, ResumeFrame::None)
+    {
+        return false;
     }
+    if stage == "geometry" {
+        return snap.content_rect_px.is_none() && s.geometry.content_settled();
+    }
+    if stage == "activity" {
+        return snap.status == "uncertain";
+    }
+    s.geometry.ready()
+        && s.pending_frames >= 2
+        && matches!(snap.status.as_str(), "ready" | "waiting_item" | "uncertain")
 }
 
 struct Capturer {
+    registration: registration::Tracker,
+    card_canvas: Option<[f64; 4]>,
+    lane: ml_shadow::Lane,
     app: tauri::AppHandle,
     id: u64,
     generation: u64,
     hwnd: i64,
     last: Instant,
-    last_ocr: Instant,
+    reader: ocr::Reader,
+    evidence: frame_evidence::FrameEvidence,
+    change: FrameChange,
+    confirming: bool,
     hud: ocr::Hud,
     active: bool,
     preview: PreviewThrottle,
+}
+
+fn same_play(before: &ocr::Hud, now: &ocr::Hud) -> bool {
+    before.remaining.is_some() && before.remaining == now.remaining
+        && before.round == now.round && before.counts == now.counts
+        && before.error.is_none() && now.error.is_none()
+}
+
+fn stable_grid(previous: Rect, measured: [f64; 4], (w, h): (u32, u32)) -> [f64; 4] {
+    // A check mark can change which separators contribute to the fit. Pin
+    // all four edges to the last published grid within one raster pixel;
+    // don't round every new fit independently or accumulate drift.
+    let [x, y, width, height] = measured;
+    let dx = x - previous.x;
+    let dy = y - previous.y;
+    // The normalized coordinates have a handful of rounding operations.
+    // Budget a few ulps, not a fraction of a raster pixel.
+    let pixel = |side: u32| 1. / side as f64 + 8. * f64::EPSILON;
+    if dx.abs().max((dx + width - previous.width).abs()) <= pixel(w)
+        && dy.abs().max((dy + height - previous.height).abs()) <= pixel(h)
+    {
+        previous.array()
+    } else {
+        measured
+    }
 }
 
 fn resume_observation_is_compatible(earlier: &ocr::Hud, current: &ocr::Hud) -> bool {
@@ -1935,28 +2203,82 @@ fn resume_observation_is_compatible(earlier: &ocr::Hud, current: &ocr::Hud) -> b
         })
 }
 
+fn prepare_resume_frame(path: &Path, manual_samples: bool) -> Result<ResumeFrame, String> {
+    let image = image::open(path)
+        .map_err(|error| format!("无法读取启动参考图：{error}"))?
+        .to_rgba8();
+    let content = vision::locate_content(&image).ok_or("启动参考图未定位到寻宝棋盘")?;
+    let hud = ocr::read_in_content(&image, content);
+    if hud.remaining != Some(45) {
+        return Ok(ResumeFrame::Earlier(EarlierFrame { image, content, hud }));
+    }
+    if manual_samples {
+        return Err("已使用手动盖面样本，不导入启动参考图".into());
+    }
+    if let Some(error) = hud.error {
+        return Err(format!("启动参考图读数失败：{error}"));
+    }
+    let round = hud.round.filter(|round| !round.is_empty()).ok_or("未读到启动参考图轮次")?;
+    let seed = vision::OpenCoverSeed::from_initial(&image, content, hud.remaining, hud.counts)?;
+    Ok(ResumeFrame::Opening { seed: Arc::new(seed), round, witness: None })
+}
+
+fn observe_cover_match(
+    witness: &mut Option<(CoverResumeMatch, Instant)>,
+    observation: CoverResumeMatch,
+    captured: Instant,
+) -> bool {
+    let confirmed = witness.is_some_and(|(previous, stamp)| {
+        previous == observation && captured > stamp
+    });
+    *witness = Some((observation, captured));
+    confirmed
+}
+
+fn cover_resume_snapshot(
+    s: &mut Session,
+    (width, height): (u32, u32),
+    observed_ms: u64,
+    content: Option<[f64; 4]>,
+) -> CaptureState {
+    let deadline = s.refresh_deadline_ms;
+    let mut snap = if content.is_none() {
+        // This rectangle had no independent live locator. Never retain it
+        // after revoking the candidate, even for overlay positioning.
+        s.geometry.observe_content(None);
+        changed_snapshot(s, "uncertain", "未定位到清晰的游戏内容区，请检查遮挡或窗口尺寸")
+    } else {
+        let mut waiting = changed_snapshot(s, "searching", "等待画面稳定");
+        // One manual refresh covers both independent observations.
+        s.refresh_deadline_ms = deadline;
+        waiting.refreshing = deadline.is_some();
+        waiting
+    };
+    snap.width = width;
+    snap.height = height;
+    snap.content_rect_px = content;
+    snap.captured_at_ms = Some(observed_ms);
+    snap.board = None;
+    snap.cells = vec!["uncertain".into(); 45];
+    snap.remaining = None;
+    snap.confirmed = false;
+    snap.completed_objects.clear();
+    snap.candidate_constraints.clear();
+    s.latest = Some(snap.clone());
+    snap
+}
+
+#[cfg(test)]
 fn encode_preview(img: &RgbaImage) -> Result<String, NativeError> {
-    let ratio = (960.0 / img.width() as f64).min(600.0 / img.height() as f64);
-    let preview = image::imageops::resize(
-        img,
-        (img.width() as f64 * ratio).round().max(1.0) as u32,
-        (img.height() as f64 * ratio).round().max(1.0) as u32,
-        image::imageops::FilterType::Triangle,
-    );
-    let preview = image::DynamicImage::ImageRgba8(preview).to_rgb8();
-    let mut jpg = vec![];
-    JpegEncoder::new_with_quality(&mut jpg, 72).encode_image(&preview)?;
-    Ok(format!(
-        "data:image/jpeg;base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(jpg)
-    ))
+    Ok(format!("data:image/jpeg;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(preview::encode(img)?)))
 }
 
 impl Capturer {
     fn publish_snapshot(
         &mut self,
         mut snap: CaptureState,
-        img: &RgbaImage,
+        img: RgbaImage,
         force_preview: bool,
         observed_ms: u64,
         work_started: Instant,
@@ -1970,9 +2292,18 @@ impl Capturer {
             status: snap.status.clone(),
             message: snap.message.clone(),
         };
-        let update_preview = self.preview.needs_preview(
-            observed_ms, &key, force_preview || snap.frame_url.is_empty(),
-        );
+        let force = force_preview || snap.frame_url.is_empty();
+        let same_pixels = self.change == FrameChange::Identical;
+        // A recheck has already run the ordinary HUD, tile, item and session
+        // gates. Only an unchanged ready revision can suppress a second UI
+        // update. Never reuse a deferred preview or the previous round.
+        let revalidated = self.change == FrameChange::Recheck && !force
+            && snap.status == "ready" && self.preview.is_current(&key);
+        let reuse_preview = revalidated || (!force && same_pixels && self.preview.can_reuse(&key));
+        let update_preview = !reuse_preview
+            && self
+                .preview
+                .needs_preview(observed_ms, &key, force || same_pixels);
         let profile_board = {
             let state = self.app.state::<AppState>();
             let s = state.session.lock().unwrap();
@@ -1981,16 +2312,12 @@ impl Capturer {
         // Build lossless normalized tiles from this same raw frame, never
         // from the downscaled JPEG preview. An unrecognized board can still
         // provide header/card-validated proposals for the player to inspect.
-        let cover_candidates = if update_preview {
-            vision::sample_cover_candidates(img, snap.content_rect_px, profile_board)
-                .map(|samples| cover_images(&samples).map(|images| (samples, images)))
-                .transpose()?
+        let cover_candidates = if update_preview && stage != "notice" {
+            vision::sample_cover_candidates(&img, snap.content_rect_px, profile_board)
         } else { None };
-        if update_preview {
-            // Resize from the source reference; avoid cloning a full WGC frame.
-            snap.frame_url = encode_preview(img)?;
-        }
+        let jpeg = update_preview.then(|| preview::encode(&img)).transpose()?;
         let state = self.app.state::<AppState>();
+        let settled;
         {
             let mut s = state.session.lock().unwrap();
             // Encoding runs outside the session lock. Never publish after an
@@ -2001,39 +2328,69 @@ impl Capturer {
                 || s.geometry.window != Some(window_geometry(self.hwnd)) {
                 return Ok(());
             }
+            s.checking_pixels = false;
             s.analysis_ms = work_started.elapsed().as_millis() as u64;
-            if std::env::var_os("BA_CAPTURE_TRACE").is_some() {
-                eprintln!(
-                    "{}",
-                    serde_json::json!({"event":"capture-state", "at_ms":now_ms(),
-                        "session_id":s.id,"capture_generation":s.capture.generation,
-                        "capture_pending":s.capture.pending,"capture_rebuilding":s.capture.rebuilding,
-                        "round_epoch":s.round_epoch,"revision":s.revision,
-                        "status":snap.status,"message":snap.message,"remaining":snap.remaining,
-                        "items":snap.items,"round":snap.round,"cells":snap.cells,
-                        "analysis_ms":s.analysis_ms,"reference_initializing":s.reference_initializing,
-                        "frame_size":[snap.width,snap.height],"content_rect_px":snap.content_rect_px,
-                        "window_geometry":s.geometry.window,"geometry_stable":s.geometry.ready(),
-                        "update_mode":snap.update_mode,"refreshing":snap.refreshing,
-                        "target_hwnd":self.hwnd,"foreground_hwnd":unsafe {GetForegroundWindow().0 as i64}})
-                );
+            // Give a missing model reply one fresh observation before memoizing
+            // the failure. A genuine ambiguous prediction needs new evidence.
+            let transient = matches!(stage, "model_pending" | "native_pending")
+                && self.lane.prediction.is_none() && snap.board.is_some()
+                && self.app.state::<ml_shadow::Shadow>().available();
+            settled = (stable_inputs(&s, &snap, stage) && !(transient && s.pending_frames == 2))
+                || (stage == "ocr" && same_pixels);
+            self.confirming = stage == "motion" || (stage != "notice" && !settled
+                && (snap.status == "searching" || s.pending_frames == 1));
+            if !self.confirming || stage != "model" {
+                self.lane.confirmation = Default::default();
             }
-            record_capture_diagnostics(&self.app, &s, &snap, stage);
-            if update_preview {
-                s.cover_candidates = cover_candidates.map(|(samples, images)| CoverCandidates {
+            if let Some(bytes) = jpeg {
+                // Only make the frame addressable after the version check.
+                snap.frame_url = state.previews.lock().unwrap().install(bytes);
+                s.cover_candidates = cover_candidates.map(|samples| CoverCandidates {
                     token: COVER_TOKENS.fetch_add(1, Ordering::Relaxed),
                     session_id: s.id,
                     generation: s.capture.generation,
                     round_epoch: s.round_epoch,
                     samples,
-                    images,
                 });
             }
             s.latest = Some(snap.clone());
         }
-        if update_preview { self.preview.published(observed_ms, key); }
-        let _ = self.app.emit_to("main", "capture-state", snap);
-        refresh_overlay(&self.app);
+        let preview_current = update_preview || reuse_preview;
+        if preview_current {
+            self.preview.published(observed_ms, key);
+        } else {
+            self.preview.defer();
+        }
+        if stage == "notice" {
+            self.evidence.hold_notice(snap.revision);
+        } else if stage == "selection" {
+            // Retain the verified unmarked pixels, not this preview's ticks.
+        } else if snap.update_mode == UpdateMode::Auto
+            && (snap.board.is_some() || settled || stage == "ocr")
+        {
+            self.evidence.remember_layout(
+                snap.revision,
+                &img,
+                snap.content_rect_px,
+                self.card_canvas,
+                snap.board.map(Rect::array),
+                settled && preview_current,
+            );
+            if stage == "motion" {
+                // A deferred native pass is never a settled observation.
+                self.evidence.wait_for_motion();
+            } else if snap.status == "ready" && snap.confirmed && snap.review.is_none() {
+                if let Some(grid) = snap.board {
+                    self.evidence.arm(grid.array(), &snap.cells);
+                }
+            }
+        } else {
+            self.evidence = Default::default();
+        }
+        if !revalidated {
+            let _ = self.app.emit_to("main", "capture-state", &snap);
+            refresh_overlay(&self.app);
+        }
         Ok(())
     }
 }
@@ -2041,31 +2398,30 @@ impl GraphicsCaptureApiHandler for Capturer {
     type Flags = (tauri::AppHandle, u64, u64, i64);
     type Error = NativeError;
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-        Ok(Self {
-            app: ctx.flags.0,
-            id: ctx.flags.1,
-            generation: ctx.flags.2,
-            hwnd: ctx.flags.3,
-            last: Instant::now() - Duration::from_secs(2),
-            last_ocr: Instant::now() - Duration::from_secs(2),
-            hud: ocr::Hud::default(),
-            active: false,
-            preview: PreviewThrottle::default(),
-        })
+        Ok(Self::with_window(ctx.flags))
+    }
+    fn on_closed(&mut self) -> Result<(), Self::Error> {
+        self.capture_closed()
     }
     fn on_frame_arrived(
         &mut self,
         frame: &mut Frame,
         control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
-        if self.last.elapsed() < Duration::from_millis(FRAME_INTERVAL_MS) {
+        let interval = if self.confirming {
+            FRAME_INTERVAL_MS / 2
+        } else {
+            FRAME_INTERVAL_MS
+        };
+        if self.last.elapsed() < Duration::from_millis(interval) {
             return Ok(());
         }
+        self.confirming = false;
         self.last = Instant::now();
         let observed_ms = now_ms();
         let state = self.app.state::<AppState>();
         let (width, height) = (frame.width(), frame.height());
-        let (manual, expected_revision, active) = {
+        let (manual, expected_revision, active, first_refresh) = {
             let mut s = state.session.lock().unwrap();
             if !capture_current(&s, self.id, self.generation, self.hwnd) {
                 control.stop();
@@ -2075,6 +2431,7 @@ impl GraphicsCaptureApiHandler for Capturer {
             s.no_frame_error_reported = false;
             // Minimize is a visibility change, not a new game resolution.
             if window_minimized(self.hwnd) {
+                s.resume.interrupt_confirmation();
                 self.active = false;
                 return Ok(());
             }
@@ -2087,7 +2444,6 @@ impl GraphicsCaptureApiHandler for Capturer {
             };
             if window_changed || frame_changed {
                 let snapshot = geometry_changed(&mut s);
-                record_capture_diagnostics(&self.app, &s, &snapshot, "geometry");
                 let _ = self.app.emit_to("main", "capture-state", snapshot);
                 refresh_overlay(&self.app);
             }
@@ -2097,42 +2453,232 @@ impl GraphicsCaptureApiHandler for Capturer {
             }
             if !frame_requested(&s) {
                 // Manual idle frames never enter pixel copy, OCR or recognition.
+                s.resume.interrupt_confirmation();
                 self.active = false;
+                self.evidence = Default::default();
                 return Ok(());
             }
             if !s.geometry.frame_stable() {
+                self.confirming = true;
                 return Ok(());
             }
-            let manual = s.profile.update_mode == UpdateMode::Manual;
-            (
-                manual,
-                s.revision,
-                !s.paused && (manual || foreground(self.hwnd)),
-            )
+            let manual = s.profile.update_mode == UpdateMode::Manual || s.refresh_deadline_ms.is_some();
+            let active = !s.paused && (manual || foreground(self.hwnd));
+            if !active {
+                s.resume.interrupt_confirmation();
+            }
+            (manual, s.revision, active, manual && s.pending_frames == 0)
         };
         let resumed = active && !self.active;
         self.active = active;
         if !active {
             return Ok(());
         }
-        let buffer = frame.buffer()?;
-        let mut scratch = Vec::new();
-        let raw = buffer.as_nopadding_buffer(&mut scratch).to_vec();
+        if resumed || first_refresh {
+            self.reader = ocr::Reader::default();
+            self.evidence = Default::default();
+        }
+        let work_started = Instant::now();
+        let mut buffer = frame.buffer()?;
+        let pitch = buffer.row_pitch() as usize;
+        let mapped = buffer.as_raw_buffer();
+        self.change = if manual {
+            FrameChange::Changed
+        } else {
+            self.evidence.compare(expected_revision, (width, height), mapped, pitch)
+        };
+        if self.change == FrameChange::Identical && self.evidence.settled {
+            // The heartbeat above is current; this is not a new UI/solver job.
+            return Ok(());
+        }
+        // Copy once even when WGC pads rows. Release the GPU mapping before
+        // OCR, matching and presentation; never retain a borrowed frame.
+        let stride = width as usize * 4;
+        let raw = if pitch == stride {
+            mapped.to_vec()
+        } else {
+            let mut pixels = Vec::with_capacity(stride * height as usize);
+            for row in mapped.chunks_exact(pitch) {
+                pixels.extend_from_slice(&row[..stride]);
+            }
+            pixels
+        };
+        drop(buffer);
         let Some(img) = RgbaImage::from_raw(width, height, raw) else {
             return Err("无效的 WGC RGBA 帧".into());
         };
-        let work_started = Instant::now();
-        let locator = {
-            let s = state.session.lock().unwrap();
+        self.read_pixels(img, expected_revision, resumed, first_refresh, manual, observed_ms, work_started)
+    }
+}
+
+impl Capturer {
+    fn with_window(flags: (tauri::AppHandle, u64, u64, i64)) -> Self {
+        Self {
+            lane: ml_shadow::Lane::default(),
+            registration: registration::Tracker::default(),
+            card_canvas: None,
+            app: flags.0,
+            id: flags.1,
+            generation: flags.2,
+            hwnd: flags.3,
+            last: Instant::now() - Duration::from_secs(2),
+            reader: ocr::Reader::default(),
+            evidence: Default::default(),
+            change: FrameChange::Changed,
+            confirming: false,
+            hud: ocr::Hud::default(),
+            active: false,
+            preview: PreviewThrottle::default(),
+        }
+    }
+
+    // Process the unpacked WGC frame before localization.
+    fn read_pixels(&mut self, mut img: RgbaImage, expected_revision: u64, resumed: bool,
+                   first_refresh: bool, manual: bool, observed_ms: u64, work_started: Instant)
+        -> Result<(), NativeError>
+    {
+        let state = self.app.state::<AppState>();
+        let (width, height) = img.dimensions();
+        let (locator, mut opening, request, epoch, register, has_activity) = {
+            let mut s = state.session.lock().unwrap();
             if !capture_current(&s, self.id, self.generation, self.hwnd)
                 || s.revision != expected_revision
                 || !frame_requested(&s)
             {
                 return Ok(());
             }
-            Arc::clone(&s.recognizer)
+            if self.change == FrameChange::Changed
+                && !manual
+                && resumed
+                && s.latest.as_ref().is_some_and(|snap| snap.status == "ready")
+            {
+                // Hide a possible flip immediately, including while waiting
+                // for a solver reply. Minor compositing drift is rechecked
+                // without toggling the native window on every frame.
+                s.checking_pixels = true;
+                refresh_overlay(&self.app);
+            }
+            let request = if matches!(s.resume, ResumeFrame::File(_)) {
+                match std::mem::take(&mut s.resume) {
+                    ResumeFrame::File(path) => Some((path, !s.cover_samples.is_empty())),
+                    _ => unreachable!(),
+                }
+            } else { None };
+            // A user retry must bypass both failed digit caches and a settled frame.
+            if std::mem::take(&mut s.recovery.fresh) {
+                s.activity.interrupt();
+                self.reader = Default::default();
+                self.hud = Default::default();
+                self.evidence = Default::default();
+                self.registration = Default::default();
+                self.lane.confirmation = Default::default();
+            }
+            let register = s.profile.board.is_none() && !s.recovery.card_edits()
+                && request.is_none() && matches!(s.resume, ResumeFrame::None);
+            if resumed { s.activity.interrupt(); }
+            (Arc::clone(&s.recognizer), s.resume.opening(), request, s.round_epoch, register,
+             s.activity.active() && s.cover_samples.is_empty())
         };
-        let content = locator.lock().unwrap().locate_content(&img);
+        // These fast paths run only on a matching capture revision. An edit,
+        // resume, resize or explicit refresh must go through recognition.
+        if !manual && request.is_none() && !first_refresh {
+            if self.change == FrameChange::Turning {
+                self.evidence.note_motion(&img);
+                self.confirming = true;
+                self.lane.used_fallback = false;
+                return Ok(());
+            }
+            if self.evidence.cold_notice(&img) {
+                self.change = FrameChange::Notice;
+            }
+            let notice = self.change == FrameChange::Notice;
+            let returning = self.change == FrameChange::Changed
+                && self.evidence.matches_suspended(expected_revision, &img);
+            if notice || returning || (self.change == FrameChange::Changed
+                && self.evidence.selection_only(expected_revision, &img))
+            {
+                let mut s = state.session.lock().unwrap();
+                if !capture_current(&s, self.id, self.generation, self.hwnd)
+                    || s.revision != expected_revision || !frame_requested(&s) || s.paused
+                {
+                    return Ok(());
+                }
+                let mut snap = if notice {
+                    if self.evidence.still_obscured() { return Ok(()); }
+                    self.evidence.suspend(&s);
+                    self.lane.prediction = None;
+                    s.activity.interrupt();
+                    s.resume.interrupt_confirmation();
+                    self.lane.confirmation = Default::default();
+                    unlocated_snapshot(&mut s, "searching", "等待翻格确认", None)
+                } else if returning {
+                    let Some(snap) = self.evidence.resume(&mut s) else {
+                        self.confirming = true;
+                        return Ok(());
+                    };
+                    s.started_ms = observed_ms;
+                    snap
+                } else {
+                    self.change = FrameChange::Selection;
+                    s.latest.clone().ok_or("缺少已确认的棋盘")?
+                };
+                snap.width = width;
+                snap.height = height;
+                snap.captured_at_ms = Some(observed_ms);
+                self.lane.used_fallback = false;
+                drop(s);
+                return self.publish_snapshot(snap, img, true, observed_ms, work_started,
+                    if notice { "notice" } else { "selection" });
+            }
+        }
+        // Registration proposes coordinates only. Keep all the existing
+        // identity/quantity/placement checks and the two-frame confirmation.
+        if !register {
+            self.registration = Default::default();
+        } else if self.registration.align(&mut img, epoch) && !manual && !resumed {
+            self.change = self.evidence.compare(expected_revision, (width,height),
+                                                img.as_raw(), width as usize * 4);
+            // Sparse matches alone never authorize result reuse.
+            if self.change == FrameChange::Identical && self.evidence.settled {
+                return Ok(());
+            }
+        }
+        if let Some((path, manual_samples)) = request {
+            // Resolve the requested PNG once on the capture worker, before a
+            // cold half-board needs this reference even to locate its HUD.
+            let prepared = prepare_resume_frame(&path, manual_samples);
+            let mut s = state.session.lock().unwrap();
+            if !capture_current(&s, self.id, self.generation, self.hwnd)
+                || s.revision != expected_revision || !frame_requested(&s) || s.paused
+            {
+                return Ok(());
+            }
+            match prepared {
+                Ok(ready) => {
+                    opening = ready.opening();
+                    if opening.is_some() {
+                        s.resume_note = Some("已读取开局盖面，等待实时棋盘核对".into());
+                    }
+                    s.resume = ready;
+                }
+                Err(error) => s.resume_note = Some(error),
+            }
+        }
+        let (measured, seed_allowed) = {
+            let mut reader = locator.lock().unwrap();
+            (reader.locate_with_readers(&img, ocr::printed_remaining, ocr::paired_fraction), reader.can_install_cover_seed())
+        };
+        // Old textured covers are a locator aid, not a permanent prerequisite.
+        // Only a live connected round may need this extra, independent probe.
+        let measured = if measured.is_none() && has_activity {
+            vision::locate_unseeded(&img, ocr::printed_remaining, ocr::paired_fraction)
+        } else { measured };
+        let ordinary_content = measured.map(|pair| pair.board);
+        let content = ordinary_content.or_else(|| {
+            if !seed_allowed { return None; }
+            opening.as_ref().and_then(|(seed, _)| seed.locate_content(&img))
+        });
+        self.card_canvas = measured.map(|layout| layout.cards).or(content);
         let (content, expected_revision, work_window) = {
             let mut s = state.session.lock().unwrap();
             if !capture_current(&s, self.id, self.generation, self.hwnd)
@@ -2150,10 +2696,11 @@ impl GraphicsCaptureApiHandler for Capturer {
                 refresh_overlay(&self.app);
                 return Ok(());
             }
-            if s.geometry.observe_content(content) {
+            if s.geometry.observe_layout(content, self.card_canvas) {
                 geometry_changed(&mut s);
             }
             if !s.geometry.ready() {
+                self.reader = ocr::Reader::default();
                 let mut snap = s.latest.clone().unwrap();
                 snap.width = width;
                 snap.height = height;
@@ -2173,7 +2720,7 @@ impl GraphicsCaptureApiHandler for Capturer {
                 drop(s);
                 return self.publish_snapshot(
                     snap,
-                    &img,
+                    img,
                     manual || resumed,
                     observed_ms,
                     work_started,
@@ -2185,8 +2732,67 @@ impl GraphicsCaptureApiHandler for Capturer {
         };
         // Numbers and pixels must come from the same frame, including immediately
         // after finishing an object. No old OCR count is paired with fresh art.
-        self.hud = ocr::read_in_content(&img, content);
-        self.last_ocr = Instant::now();
+        let layout = measured.unwrap_or_else(|| vision::Layout::original(content));
+        if register {
+            registration::align_art(&mut img, layout.cards);
+        }
+        let hud = {
+            let shadow = self.app.state::<ml_shadow::Shadow>();
+            let deadline = Instant::now() + ml_shadow::AUTO_WAIT;
+            self.reader.read_layout(&img, layout, Some(&mut |crop| shadow.read_count(crop, deadline)))
+        };
+        let raw_remaining = hud.remaining;
+        let mut hud = hud;
+        let mut scene = vision::activity::Scene::read(
+            &img, layout, hud.round.as_deref(), raw_remaining, hud.counts,
+        );
+        // Check the raw tray before a prior round's corrections can rewrite
+        // the counter, bridge a missing reading, or pin an obsolete item.
+        let expected_revision = {
+            let mut s = state.session.lock().unwrap();
+            if !capture_current(&s, self.id, self.generation, self.hwnd)
+                || s.revision != expected_revision || !frame_requested(&s)
+            {
+                return Ok(());
+            }
+            use vision::activity::Decision;
+            match s.activity.observe(&mut scene, || {
+                hud.error.is_none() && hud.counts.iter().all(Option::is_some)
+                    && vision::activity::complete_tray(&img, layout)
+            }) {
+                Decision::Same => {}
+                check @ (Decision::Checking | Decision::Incomplete) => {
+                    let (status, message, deadline) = if check == Decision::Incomplete {
+                        ("uncertain", "新棋盘的物品栏未读清，请移开遮挡后重新识别", None)
+                    } else {
+                        ("searching", "正在确认新棋盘", s.refresh_deadline_ms)
+                    };
+                    let mut snap = unlocated_snapshot(&mut s, status, message, deadline);
+                    snap.width = width;
+                    snap.height = height;
+                    snap.content_rect_px = Some(content);
+                    snap.captured_at_ms = Some(observed_ms);
+                    drop(s);
+                    return self.publish_snapshot(snap, img, true, observed_ms, work_started, "activity");
+                }
+                Decision::Changed => {
+                    clear_round(&mut s);
+                    s.round = hud.round.clone();
+                    s.pending_round = None;
+                    s.round_reads = 0;
+                    self.reader = Default::default();
+                    self.hud = Default::default();
+                    self.lane = Default::default();
+                    self.registration = Default::default();
+                    self.evidence = Default::default();
+                    self.change = FrameChange::Changed;
+                }
+            }
+            s.recovery.apply_header(&mut hud, layout.peer.is_some());
+            s.revision
+        };
+        let unchanged_play = !resumed && !first_refresh && same_play(&self.hud, &hud);
+        self.hud = hud;
         if let Some(error) = &self.hud.error {
             let snapshot = {
                 let mut s = state.session.lock().unwrap();
@@ -2195,25 +2801,37 @@ impl GraphicsCaptureApiHandler for Capturer {
                 {
                     return Ok(());
                 }
-                let mut snapshot = changed_snapshot(&mut s, "error", error);
+                s.resume.interrupt_confirmation();
+                // A window with obscured or conflicting labels is still connected.
+                let status = if self.hud.round_pending || self.hud.fraction_pending { "uncertain" } else { "error" };
+                let mut snapshot = changed_snapshot(&mut s, status, error);
                 snapshot.width = width;
                 snapshot.height = height;
                 snapshot.content_rect_px = Some(content);
                 snapshot.captured_at_ms = Some(observed_ms);
                 snapshot.confirmed = false;
+                snapshot.board = None;
+                snapshot.cells = vec!["uncertain".into(); 45];
+                snapshot.completed_objects.clear();
+                snapshot.candidate_constraints.clear();
+                snapshot.card_fingerprints = Default::default();
+                snapshot.reference_ready = [false; 3];
+                snapshot.finish = [false; 3];
+                snapshot.items = unread_items();
                 for (index, item) in snapshot.items.iter_mut().enumerate() {
                     item.remaining_count = self.hud.counts.get(index).copied().flatten()
                         .and_then(|count| i32::try_from(count).ok()).unwrap_or(-1);
                 }
-                snapshot.remaining = self.hud.remaining;
+                // Neither paired crop has a corroborating board on an OCR error.
+                snapshot.remaining = self.hud.remaining.filter(|_| layout.peer.is_none());
                 snapshot.round = self.hud.round.clone();
                 s.latest = Some(snapshot.clone());
                 snapshot
             };
-            return self.publish_snapshot(snapshot, &img, manual || resumed,
+            return self.publish_snapshot(snapshot, img, manual || resumed,
                 observed_ms, work_started, "ocr");
         }
-        let (recognizer, calibration, work_revision, work_epoch) = {
+        let calibration = {
             let mut s = state.session.lock().unwrap();
             if !capture_current(&s, self.id, self.generation, self.hwnd)
                 || s.revision != expected_revision
@@ -2230,8 +2848,9 @@ impl GraphicsCaptureApiHandler for Capturer {
                 refresh_overlay(&self.app);
                 return Ok(());
             }
-            observe_round(&mut s, self.hud.round.clone());
-            let calibration = s.profile.board.map(|r| {
+            // In the ML build a transient check mark must not hide the
+            // whole window. Keep the last paint until we have a tile mask.
+            s.profile.board.map(|r| {
                 let [x, y, w, h] = vision::layout_region(content, vision::LayoutAnchor::Center);
                 [
                     (x + r.x * w) / width as f64,
@@ -2239,48 +2858,137 @@ impl GraphicsCaptureApiHandler for Capturer {
                     r.width * w / width as f64,
                     r.height * h / height as f64,
                 ]
-            });
-            (
-                Arc::clone(&s.recognizer),
-                calibration,
-                s.revision,
-                s.round_epoch,
-            )
+            })
         };
-        // Expensive image work never holds the UI/session lock. Edits, stop,
-        // refresh timeouts and new sessions can invalidate the result meanwhile.
-        // Restore only explicitly supplied, earlier evidence from this same
-        // round. It must earn a complete recognition itself; the current frame
-        // then passes the normal tracking identity/geometry/conflict checks.
-        if self.hud.round.is_some() && self.hud.remaining.is_some()
-            && self.hud.counts.iter().all(Option::is_some)
-        {
-            let resume = state.resume_frame.lock().unwrap().take();
-            if let Some(path) = resume {
-                let earlier = image::open(&path)?.to_rgba8();
-                if let Some(earlier_content) = vision::locate_content(&earlier) {
-                    let earlier_hud = ocr::read_in_content(&earlier, earlier_content);
-                    if resume_observation_is_compatible(&earlier_hud, &self.hud) {
-                        let mut reader = recognizer.lock().unwrap();
-                        let observation = reader.analyze_completed_in_content(
-                            &earlier, earlier_content, None,
-                            earlier_hud.remaining, earlier_hud.counts,
-                        );
-                        let _ = reader.resolve_partial(
-                            &earlier, &observation, Some(earlier_content), earlier_hud.counts,
-                        );
+
+        if let Some((seed, round)) = opening {
+            let proof = match (self.hud.round.as_deref(), self.hud.remaining, self.hud.counts) {
+                _ if !seed_allowed => Some(Err("已有盖面参考，不导入启动参考图".to_owned())),
+                (Some(now), _, _) if now != round => Some(Err("启动参考图与当前棋盘轮次不同".into())),
+                (Some(_), Some(remaining), [Some(a), Some(b), Some(c)]) => Some(
+                    seed.verify_current(&img, content, calibration, Some(remaining), self.hud.counts)
+                        .map(|covered| CoverResumeMatch {
+                            generation: self.generation, covered, remaining, counts: [a, b, c],
+                        }),
+                ),
+                _ => None,
+            };
+            let mut reader = locator.lock().unwrap();
+            let mut s = state.session.lock().unwrap();
+            // Match expensive work to the original session and window.
+            if !capture_current(&s, self.id, self.generation, self.hwnd)
+                || s.revision != expected_revision || !frame_requested(&s) || s.paused
+                || s.geometry.window != work_window || !s.geometry.ready()
+                || window_minimized(self.hwnd) || work_window != Some(window_geometry(self.hwnd))
+                || !matches!(&s.resume, ResumeFrame::Opening { seed: current, .. } if Arc::ptr_eq(current, &seed))
+            {
+                return Ok(());
+            }
+            let proof = if s.pending_round.is_some()
+                || s.round.as_ref().is_some_and(|current| current != &round)
+            {
+                Some(Err("启动参考图和当前连接不是同一轮".into()))
+            } else { proof };
+            let mut waiting = false;
+            let mut installed = false;
+            let rejection = match proof {
+                None => {
+                    s.resume.interrupt_confirmation();
+                    waiting = ordinary_content.is_none();
+                    None
+                }
+                Some(Err(error)) => Some(error),
+                Some(Ok(observation)) => {
+                    let ResumeFrame::Opening { witness, .. } = &mut s.resume else { unreachable!() };
+                    if !observe_cover_match(witness, observation, self.last) {
+                        s.resume_note = Some("开局盖面已匹配一帧，等待下一帧核对".into());
+                        waiting = true;
+                        None
+                    } else if reader.install_cover_seed(&seed) {
+                        s.resume = ResumeFrame::None;
+                        s.resume_note = Some("开局盖面已由两帧实时画面确认".into());
+                        installed = true;
+                        None
+                    } else {
+                        Some("已有盖面参考，不导入启动参考图".into())
                     }
                 }
+            };
+            if let Some(reason) = rejection {
+                s.resume = ResumeFrame::None;
+                s.resume_note = Some(reason);
+            }
+            let snapshot = if waiting {
+                Some(cover_resume_snapshot(&mut s, (width, height), observed_ms, Some(content)))
+            } else if !installed && ordinary_content.is_none() {
+                Some(cover_resume_snapshot(&mut s, (width, height), observed_ms, None))
+            } else {
+                None
+            };
+            drop(s);
+            drop(reader);
+            if let Some(snapshot) = snapshot {
+                return self.publish_snapshot(snapshot, img, manual || resumed,
+                    observed_ms, work_started, "cover_resume");
             }
         }
-        let analysis = recognizer.lock().unwrap().analyze_completed_in_content(
+
+        let (recognizer, work_revision, work_epoch, earlier, tracking) = {
+            let mut s = state.session.lock().unwrap();
+            if !capture_current(&s, self.id, self.generation, self.hwnd)
+                || s.revision != expected_revision || !frame_requested(&s) || s.paused
+            {
+                return Ok(());
+            }
+            // Provisional content never advances the round or supplies solver inputs.
+            observe_round(&mut s, self.hud.round.clone());
+            let earlier = if self.hud.round.is_some() && self.hud.remaining.is_some()
+                && self.hud.counts.iter().all(Option::is_some)
+                && matches!(s.resume, ResumeFrame::Earlier(_))
+            {
+                match std::mem::take(&mut s.resume) {
+                    ResumeFrame::Earlier(earlier)
+                        if resume_observation_is_compatible(&earlier.hud, &self.hud) => Some(earlier),
+                    _ => None,
+                }
+            } else { None };
+            (Arc::clone(&s.recognizer), s.revision, s.round_epoch, earlier, s.recovery.tracking())
+        };
+        // Keep the historical partial-item handoff for non-opening screenshots.
+        // It still earns its own recognition and the live tracker rechecks it.
+        if let Some(earlier) = earlier {
+            let mut reader = recognizer.lock().unwrap();
+            let observation = reader.analyze_completed_in_content(
+                &earlier.image, earlier.content, None, earlier.hud.remaining, earlier.hud.counts,
+            );
+            let _ = reader.resolve_partial(
+                &earlier.image, &observation, Some(earlier.content), earlier.hud.counts,
+            );
+        }
+        // An edit never overwrites the reader's cache. Only the local frame
+        // uses this baseline; new covers must also pass the final mask check.
+        if let Some(track) = tracking {
+            self.hud.remaining = Some(track.hint());
+        }
+        let mut analysis = recognizer.lock().unwrap().analyze_layout(
             &img,
-            content,
+            layout,
             calibration,
             self.hud.remaining,
             self.hud.counts,
+            tracking.and_then(|track| track.covered()),
         );
-        let (partial_analysis, partial_counts) = {
+        // A tracked total below 45 can make the native count check reject a
+        // new opening. Detect the full, unedited grid before applying old pins.
+        let fresh_board = raw_remaining == Some(45) && analysis.finish == [false; 3]
+            && (analysis.fresh_initial_grid || (tracking.is_some() && analysis.board.is_some()
+                && analysis.cells.len() == 45 && analysis.cells.iter().all(|c| c == "unknown")));
+        let native_count = tracking.and_then(|t| t.observed_count(&analysis, raw_remaining));
+        if let Some(n) = native_count {
+            self.hud.remaining = Some(n);
+        }
+        let measured_badges = analysis.shapes.iter().all(|sh| !sh.contains(&0));
+        let (partial_analysis, partial_counts, display_grid) = {
             let mut s = state.session.lock().unwrap();
             if !capture_current(&s, self.id, self.generation, self.hwnd)
                 || s.revision != work_revision
@@ -2289,7 +2997,20 @@ impl GraphicsCaptureApiHandler for Capturer {
             {
                 return Ok(());
             }
+            // The model and the native fallback both read this frame's
+            // measured grid. Only the published geometry may stay pinned.
+            let display_grid = match (s.latest.as_ref().and_then(|snap| snap.board), analysis.board) {
+                (Some(old), Some(now)) if unchanged_play => Some(stable_grid(old, now, (width, height))),
+                _ => analysis.board,
+            };
+            s.recovery.corrected_finish(&mut analysis, self.hud.counts);
+            reuse_round_badge(&s, &mut analysis, &self.hud, (width, height));
             update_card_items(&mut s, &analysis.shapes, self.hud.counts, analysis.finish);
+            if s.recovery.card_edits() {
+                let session = &mut *s;
+                session.recovery.follow_counts(&mut session.items, self.hud.counts, &analysis.cells);
+                session.confirmed = valid_items(&session.items);
+            }
             let mut corrected = analysis.clone();
             corrected.shapes = s.items.iter().map(|i| [i.width, i.height]).collect();
             let counts = std::array::from_fn(|i| {
@@ -2297,17 +3018,90 @@ impl GraphicsCaptureApiHandler for Capturer {
                     .get(i)
                     .and_then(|item| u32::try_from(item.remaining_count).ok())
             });
-            (corrected, counts)
+            (corrected, counts, display_grid)
         };
         // Reuse the same content transform and current confirmed item corrections.
         // The matcher never writes its footprints back into observed cell labels.
-        let partial = recognizer.lock().unwrap().resolve_partial(
-            &img,
-            &partial_analysis,
-            Some(content),
-            partial_counts,
-        );
-        let partial_placements: Vec<InferredPlacement> = if partial.complete {
+        let motion_pending;
+        let (mut analysis, partial, mut review) = {
+            let deadline = state.session.lock().unwrap().refresh_deadline_ms;
+            self.lane.used_fallback = false;
+            if resumed || first_refresh {
+                self.lane.confirmation = Default::default();
+            }
+            let model = self.app.state::<ml_shadow::Shadow>();
+            let mut predict = |remaining| model.predict(
+                &img, &partial_analysis,
+                // Count covers without using the edited number to choose
+                // which uncertain edge pixels to reclassify as covers.
+                layout.cards, partial_counts, remaining, self.hud.remaining_ocr || tracking.is_some(),
+                deadline, work_epoch, &mut self.lane.confirmation);
+            self.lane.prediction = predict(self.hud.remaining);
+            if let (Some(track), Some(first)) = (tracking, self.lane.prediction.as_ref()) {
+                if first["reason"] == "cover_count_mismatch" && native_count.is_none() {
+                    if let Some(n) = track.model_count(first) {
+                        // Only the cover count changed. Run the placement pass
+                        // once with that count on these exact same pixels.
+                        self.hud.remaining = Some(n);
+                        self.lane.prediction = predict(Some(n));
+                    }
+                }
+            }
+            let selected = ml_shadow::primary(&partial_analysis, self.lane.prediction.as_ref(),
+                partial_counts, self.hud.remaining);
+            // The new route needs a confirmed board and an independent
+            // count of covers. Neither a proposed projection nor native
+            // fallback may turn an OCR disagreement into a recommendation.
+            let require_confirmation = selected.is_none() && if tracking.is_some() {
+                layout.peer.is_some()
+            } else {
+                self.hud.remaining_ocr
+            };
+            let review = if !require_confirmation && selected.is_none() && partial_analysis.board.is_some() {
+                let items: Vec<_> = partial_analysis.shapes.iter().zip(partial_counts)
+                    .map(|(shape, n)| ItemSpec { width: shape[0], height: shape[1],
+                        remaining_count: n.map_or(-1, |n| n as i32) }).collect();
+                self.lane.prediction.as_ref().and_then(|p| BoardReview::from_model(p, &items, self.hud.remaining))
+            } else { None };
+            // The uncovered tile can appear before its counter changes.
+            // Do not run the parallel rectangle search on moving, contradictory
+            // evidence. Reinspect the very next observation, including an
+            // identical one; persistent ambiguity still gets the real fallback.
+            motion_pending = !manual && selected.is_none() && !require_confirmation
+                && partial_analysis.board.is_some() && self.change == FrameChange::Changed
+                && ml_shadow::needs_fallback(review.as_ref())
+                && self.lane.prediction.as_ref().is_some_and(|p| p["reason"] == "cover_count_mismatch");
+            if let Some((mut a, result)) = selected {
+                if a.completed_objects.is_empty() && a.cells.iter().any(|c| c=="completed") {
+                    recognizer.lock().unwrap().measure_finished(&img,&mut a);
+                }
+                (a, result, None)
+            } else if require_confirmation || motion_pending {
+                self.hud.remaining = None;
+                analysis.present = false;
+                analysis.message = if self.lane.prediction.as_ref()
+                    .is_some_and(|p| p["reason"] == "cover_count_mismatch") {
+                    "翻格数量与画面尚未一致".into()
+                } else {
+                    "等待画面稳定".into()
+                };
+                let message = analysis.message.clone();
+                (analysis, vision::partial::Recognition {
+                    complete: false, placements: Vec::new(), message,
+                }, None)
+            } else if ml_shadow::needs_fallback(review.as_ref()) {
+                let result = recognizer.lock().unwrap().resolve_partial(
+                    &img, &partial_analysis, Some(layout.cards), partial_counts);
+                self.lane.used_fallback = true;
+                (analysis, result, review)
+            } else {
+                (analysis, vision::partial::Recognition {
+                    complete: false, placements: Vec::new(), message: "模型预览".into(),
+                }, review)
+            }
+        };
+        analysis.board = display_grid;
+        let mut partial_placements: Vec<InferredPlacement> = if partial.complete {
             partial
                 .placements
                 .iter()
@@ -2337,12 +3131,13 @@ impl GraphicsCaptureApiHandler for Capturer {
             }
             s.last_frame_ms = now_ms();
             s.analysis_ms = work_started.elapsed().as_millis() as u64;
-            let all_covered = full_cover_observed(&analysis, self.hud.remaining);
+            let manual_deadline = s.refresh_deadline_ms;
+            let all_covered = fresh_board || full_cover_observed(&analysis, raw_remaining);
             if observe_full_cover(&mut s, all_covered) {
                 // Do not publish analysis built with the previous round's cache.
                 let mut snap = changed_snapshot(&mut s, "searching", "新轮次，重新读取卡片");
                 if manual {
-                    s.refresh_deadline_ms = Some(now_ms() + 15000);
+                    s.refresh_deadline_ms = manual_deadline;
                     snap.refreshing = true;
                     s.latest = Some(snap.clone());
                 }
@@ -2351,104 +3146,90 @@ impl GraphicsCaptureApiHandler for Capturer {
                 refresh_overlay(&self.app);
                 return Ok(());
             }
-            if analysis.present && self.hud.remaining.is_some_and(|n| n < 45) {
-                s.seen_opened = true;
-            }
-            let partial_resolved = partial.complete
-                && project_partial_board(&analysis.cells, &s.items, &partial_placements).is_some();
-            let candidate = format!(
-                "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{partial_resolved}|{width}x{height}",
-                analysis.cells,
-                s.items,
-                self.hud.remaining,
-                self.hud.round,
-                analysis.completed_objects,
-                analysis.candidate_constraints,
-                partial_placements
-            );
             if resumed {
                 s.pending.clear();
                 s.pending_frames = 0;
             }
-            if s.pending != candidate {
-                s.pending = candidate.clone();
-                s.pending_frames = 1;
-                if !manual {
-                    s.started_ms = observed_ms;
-                    s.refresh_bootstrap = s.reference_initializing;
-                }
-            } else {
-                s.pending_frames = s.pending_frames.saturating_add(1);
-            }
-            let opened = analysis
-                .cells
-                .iter()
-                .filter(|c| c.as_str() != "unknown")
-                .count() as u32;
-            let (mut status, mut message) = if !analysis.present {
-                ("uncertain", analysis.message.clone())
-            } else if !s.confirmed {
-                ("uncertain", item_reading_error(&s.items, Some(&self.hud.count_errors)))
-            } else if s.pending_round.is_some() {
-                ("uncertain", "正在确认轮次，暂停推荐".into())
-            } else if self.hud.remaining.is_none() {
-                ("uncertain", "未读到剩余格数，等待清晰画面".into())
-            } else if !partial_resolved
-                && awaiting_item_completion(&analysis.cells, self.hud.remaining)
-            {
-                (
-                    "waiting_item",
-                    if manual {
-                        "局部物品位置尚未确认，暂停概率；继续翻格后点击刷新".into()
-                    } else {
-                        "局部物品位置尚未确认，暂停概率；继续翻格后自动重试".into()
-                    },
-                )
-            } else if !partial_resolved && analysis.cells.iter().any(|c| c == "uncertain") {
-                (
-                    "uncertain",
-                    if analysis.manual_cover_mismatch {
-                        "未翻开样本不匹配，请检查画面或更新样本".into()
-                    } else {
-                        "有格子待确认，请在预览中校正".into()
-                    },
-                )
-            } else if opened != 45 - self.hud.remaining.unwrap() {
-                ("uncertain", "翻格数量与画面尚未一致".into())
-            } else if s.remaining.is_some_and(|n| self.hud.remaining.unwrap() > n) {
-                ("uncertain", "棋盘恢复过程中，等待新轮次稳定".into())
-            } else if s.pending_frames < 2 {
-                ("searching", "等待画面稳定".into())
-            } else {
-                ("ready", "棋盘已同步".into())
+            let partial_resolved = partial.complete
+                && project_partial_board(&analysis.cells, &s.items, &partial_placements).is_some();
+            let mut partial_resolved = recovery::reconcile(&mut s, &mut analysis, self.hud.remaining,
+                &mut partial_placements, &mut review, partial_resolved);
+            // Validate actual covers, never the solver projection (it retires
+            // whole items) or a provisional input with unread cells relaxed.
+            let observed = if partial_resolved { &analysis.cells } else {
+                review.as_ref().map_or(&analysis.cells, |r| &r.cells)
             };
-            if manual {
-                if s.refresh_deadline_ms.is_some_and(|d| now_ms() >= d) {
-                    s.refresh_deadline_ms = None;
-                    status = "error";
-                    message = "画面未能稳定，请等动画结束后重新刷新".into();
-                } else if s.items.iter().any(|item| item.remaining_count < 0)
-                    || s.pending_frames >= 2
+            let verified = analysis.board.is_some()
+                && s.recovery.verify_count(observed, self.hud.remaining);
+            if analysis.board.is_some() && !verified {
+                if let Some(r) = &mut review { r.input = None; }
+                partial_resolved = false;
+                s.transition = None;
+            }
+            let (status, message) = assess_observation(
+                &mut s, &analysis, &self.hud, &partial_placements,
+                partial_resolved, review.as_ref(), (width, height), observed_ms,
+            );
+            if manual && status != "ready" && status != "error"
+                && self.lane.prediction.is_none() && !partial_resolved
+                && analysis.board.is_some()
+                && self.app.state::<ml_shadow::Shadow>().available()
+            {
+                // A timed-out prediction isn't a negative answer. Do not
+                // turn two unanswered observations into a terminal snapshot.
+                s.refresh_deadline_ms = manual_deadline;
+            }
+            if status == "ready" && measured_badges {
+                remember_badges(&mut s, &analysis, &self.hud, (width, height));
+                if raw_remaining == Some(45) && tracking.is_none() && calibration.is_none()
+                    && self.lane.prediction.as_ref().is_some_and(|p| p["status"] == "confirmed"
+                        && p["cells"].as_array().is_some_and(|cells| cells.len()==45
+                            && cells.iter().all(|c| c=="unknown")))
                 {
-                    s.refresh_deadline_ms = None;
-                    if status == "ready" {
-                        message = "手动快照已更新；翻格后请再次刷新".into();
+                    if let (Some(board), Ok(mut reader)) = (partial_analysis.board, recognizer.try_lock()) {
+                        reader.register_opening(&img, layout.board, board);
                     }
                 }
             }
-            if status == "ready" {
-                s.remaining = self.hud.remaining;
-                if opened > 0 {
-                    s.seen_opened = true;
+            let message = if status != "ready" { message }
+                else if self.lane.used_fallback { "原识别器已确认".into() }
+                else { "模型已确认".into() };
+            let mut review = review.filter(|_| matches!(status, "waiting_item" | "uncertain")
+                && s.pending_round.is_none() && s.full_cover_reads == 0
+                && !s.remaining.zip(self.hud.remaining).is_some_and(|(old,new)| new > old));
+            if let Some(r) = &mut review {
+                if s.pending_frames < 2 || !s.confirmed {
+                    r.input = None;
                 }
             }
-            let signature = format!("{status}|{candidate}|{message}");
+            if !s.recovery.notice.is_empty() && !partial_resolved
+                && review.as_ref().is_none_or(|r| r.input.is_none()) && s.pending_frames >= 2 {
+                s.transition = None;
+            }
+            let message = if review.is_some() && s.confirmed {
+                "模型预览".to_string()
+            } else { message };
+            let signature = format!("{status}|{}|{message}|{}", s.pending,
+                review.as_ref().is_some_and(|r| r.input.is_some()));
             if s.published != signature {
+                if s.result.is_some() && status != "uncertain" && status != "waiting_item" {
+                    s.transition = overlay_transition::Transition::from_result(&s, now_ms());
+                }
                 s.published = signature;
                 s.revision += 1;
+                s.calculating = false;
                 s.result = None;
             }
-            let snap = CaptureState {
+            // A clipped 39 can look exactly like a valid 3 or 9. Retain the
+            // observation for diagnosis, but never publish it in the preview
+            // unless the paired window also has a matching visible cover count.
+            let displayed_remaining = self.hud.remaining.filter(|&n| {
+                layout.peer.is_none() || (analysis.present && analysis.board.is_some()
+                    && analysis.cells.iter().filter(|s| s.as_str() == "unknown").count() == n as usize)
+            });
+            let mut snap = CaptureState {
+                recovery: Default::default(),
+                review,
                 session_id: s.id,
                 round_epoch: s.round_epoch,
                 revision: s.revision,
@@ -2464,8 +3245,8 @@ impl GraphicsCaptureApiHandler for Capturer {
                 board: analysis.board.map(Rect::from),
                 cells: analysis.cells,
                 items: s.items.clone(),
-                remaining: self.hud.remaining,
-                round: s.round.clone(),
+                remaining: displayed_remaining,
+                round: self.hud.round.clone(),
                 confirmed: s.confirmed,
                 update_mode: s.profile.update_mode,
                 refreshing: s.refresh_deadline_ms.is_some(),
@@ -2477,30 +3258,49 @@ impl GraphicsCaptureApiHandler for Capturer {
                 card_fingerprints: analysis.card_fingerprints,
                 finish: analysis.finish,
             };
-            s.reference_initializing = !snap
-                .reference_ready
-                .iter()
-                .zip(snap.finish)
-                .all(|(r, f)| *r || f);
-            let stage = if !analysis.present {
-                "vision"
-            } else if self.hud.remaining.is_none() || !s.confirmed {
-                "ocr_or_cards"
-            } else {
-                "observation"
+            if snap.can_solve() {
+                s.activity.remember(scene);
+                s.recovery.remember(&snap, self.hud.counts);
+            } else if verified && tracking.is_some() && s.pending_frames >= 2
+                && s.pending_round.is_none() && s.full_cover_reads == 0
+                && snap.remaining.is_some() && snap.remaining == native_count
+                && snap.review.is_none() && snap.status != "error"
+            {
+                s.recovery.remember_visibility(&snap.cells, snap.remaining);
+            }
+            snap.recovery = s.recovery.view();
+            snap.recovery.filter_exclusions(&snap.items);
+            if (layout.peer.is_some() && snap.remaining.is_none())
+                || (s.pending_frames >= 2 && !snap.can_solve())
+                || s.transition.as_ref().is_some_and(|t| !t.compatible(&s, &snap, now_ms()))
+            {
+                s.transition = None;
+            }
+            let stage = match (self.lane.used_fallback, partial_resolved) {
+                (false, true) => "model",
+                (false, false) => "model_pending",
+                (true, true) => "native_fallback",
+                (true, false) => "native_pending",
             };
-            (snap, stage)
+            // Publish the new mask and its revision atomically. JPEG
+            // encoding below cannot expose a half-updated session to the
+            // presentation heartbeat.
+            s.latest = Some(snap.clone());
+            (snap, if motion_pending { "motion" } else { stage })
         };
+        if register && measured_badges {
+            self.registration.remember(&img, &snapshot.0, layout.cards);
+        }
         self.publish_snapshot(
             snapshot.0,
-            &img,
+            img,
             manual || resumed,
             observed_ms,
             work_started,
             snapshot.1,
         )
     }
-    fn on_closed(&mut self) -> Result<(), Self::Error> {
+    fn capture_closed(&mut self) -> Result<(), NativeError> {
         let state = self.app.state::<AppState>();
         let snap = {
             let mut s = state.session.lock().unwrap();
@@ -2509,6 +3309,7 @@ impl GraphicsCaptureApiHandler for Capturer {
             }
             s.capture.failed = true;
             s.capture.pending = false;
+            s.resume = ResumeFrame::None;
             invalidate(&mut s);
             s.refresh_deadline_ms = None;
             let revision = s.revision;
@@ -2555,6 +3356,85 @@ mod session_tests {
             assert!(!resume_observation_is_compatible(&earlier, &invalid));
         }
         assert!(!resume_observation_is_compatible(&ocr::Hud::default(), &current));
+    }
+
+    #[test]
+    fn ordinary_connection_has_no_resume_and_explicit_path_is_only_bound_once() {
+        let state = AppState::default();
+        assert!(matches!(take_launch_resume(&state), ResumeFrame::None));
+        *state.resume_frame.lock().unwrap() = Some(PathBuf::from("opening.png"));
+        assert!(matches!(take_launch_resume(&state), ResumeFrame::File(path) if path == Path::new("opening.png")));
+        assert!(matches!(take_launch_resume(&state), ResumeFrame::None));
+    }
+
+    #[test]
+    fn opening_resume_needs_two_distinct_matching_captures_in_the_same_generation() {
+        let mut witness = None;
+        let now = Instant::now();
+        let seen = CoverResumeMatch { generation: 1, covered: 7, remaining: 3, counts: [1, 2, 3] };
+        assert!(!observe_cover_match(&mut witness, seen, now));
+        assert!(!observe_cover_match(&mut witness, seen, now));
+        let changed = CoverResumeMatch { covered: 11, ..seen };
+        assert!(!observe_cover_match(&mut witness, changed, now + Duration::from_millis(1)));
+        let rebuilt = CoverResumeMatch { generation: 2, ..changed };
+        assert!(!observe_cover_match(&mut witness, rebuilt, now + Duration::from_millis(2)));
+        assert!(observe_cover_match(&mut witness, rebuilt, now + Duration::from_millis(3)));
+    }
+
+    #[cfg(feature = "capture-fixtures")]
+    #[test]
+    fn replacing_manual_samples_and_resetting_round_discard_opening_resume() {
+        let image = image::load_from_memory(include_bytes!(
+            "../tests/fixtures/pc-jp-20261201-fullscreen-initial.png"
+        )).unwrap().to_rgba8();
+        let seed = vision::OpenCoverSeed::from_initial(
+            &image, [0.0, 0.0, 3840.0, 2160.0], Some(45), [Some(4), Some(3), Some(1)],
+        ).unwrap();
+        let seed = Arc::new(seed);
+        let pending = || ResumeFrame::Opening {
+            seed: Arc::clone(&seed), round: "1".into(), witness: None,
+        };
+        let mut session = Session { resume: pending(), ..Session::default() };
+        replace_cover_samples(&mut session, vec![CoverSample { rgb: vec![[0; 3]; SAMPLE_SIZE * SAMPLE_SIZE] }]);
+        assert!(matches!(session.resume, ResumeFrame::None));
+        assert!(!session.recognizer.lock().unwrap().can_install_cover_seed());
+        session.resume = pending();
+        clear_round(&mut session);
+        assert!(matches!(session.resume, ResumeFrame::None));
+        assert!(!session.recognizer.lock().unwrap().can_install_cover_seed());
+    }
+
+    #[test]
+    fn opening_resume_waits_inside_one_manual_refresh_and_drops_rejected_geometry() {
+        let mut s = Session::default();
+        s.profile.update_mode = UpdateMode::Manual;
+        s.refresh_deadline_ms = Some(1000);
+        let content = [0.0, 0.0, 3840.0, 2160.0];
+        s.geometry.observe_content(Some(content));
+        let waiting = cover_resume_snapshot(&mut s, (3840, 2160), 300, Some(content));
+        assert!(waiting.refreshing && frame_requested(&s));
+        assert_eq!(s.refresh_deadline_ms, Some(1000));
+        assert!(waiting.board.is_none() && !waiting.confirmed);
+        let rejected = cover_resume_snapshot(&mut s, (3840, 2160), 500, None);
+        assert!(!rejected.refreshing && !frame_requested(&s));
+        assert_eq!(rejected.content_rect_px, None);
+        assert_eq!(s.geometry.content, None);
+    }
+
+    #[test]
+    fn manual_connection_reads_once_only_when_explicitly_requested() {
+        let mut s = Session::default();
+        s.profile.update_mode = UpdateMode::Manual;
+        let ordinary = manual_connection_snapshot(&mut s, None, 200).unwrap();
+        assert_eq!(ordinary.status, "manual");
+        assert!(!frame_requested(&s));
+
+        let requested = manual_connection_snapshot(&mut s, Some(true), 300).unwrap();
+        assert!(requested.refreshing && frame_requested(&s));
+        assert_eq!(s.profile.update_mode, UpdateMode::Manual);
+        assert_eq!(s.refresh_deadline_ms, Some(15300));
+        assert!(manual_connection_snapshot(&mut s, Some(true), 400).is_none());
+        assert_eq!(s.refresh_deadline_ms, Some(15300));
     }
 
     #[test]
@@ -2883,7 +3763,9 @@ mod session_tests {
                 remaining_count: 1,
             };
             assert!(!valid_items(&items), "{width}x{height}");
-            assert!(item_reading_error(&items, None).contains("无法放入 9×5 棋盘"));
+            assert!(
+                item_reading_error(&items, None, UpdateMode::Manual).contains("无法放入 9×5 棋盘")
+            );
         }
     }
 
@@ -2900,17 +3782,30 @@ mod session_tests {
         items[1].remaining_count = -1;
         items[2].remaining_count = -1;
         assert_eq!(
-            item_reading_error(&items, None),
+            item_reading_error(&items, None, UpdateMode::Manual),
             "未读到物品 2、3 的剩余件数，请刷新或校正"
         );
         items[1].width = 0;
-        assert!(item_reading_error(&items, None).contains("未读到物品 2 的尺寸"));
+        assert!(
+            item_reading_error(&items, None, UpdateMode::Manual).contains("未读到物品 2 的尺寸")
+        );
         let reasons = [None, Some("识别结果不是有效数字".into()), None];
-        assert!(item_reading_error(&items, Some(&reasons))
-            .contains("物品 2 的数量识别失败：识别结果不是有效数字"));
+        assert!(
+            item_reading_error(&items, Some(&reasons), UpdateMode::Manual)
+                .contains("物品 2 的数量识别失败：识别结果不是有效数字")
+        );
         items[1].remaining_count = 1;
-        assert!(!item_reading_error(&items, Some(&reasons)).contains("数量识别失败"),
-            "a corrected or Finish count must not retain a rejected raw OCR reason");
+        assert!(
+            !item_reading_error(&items, Some(&reasons), UpdateMode::Manual)
+                .contains("数量识别失败"),
+            "a corrected or Finish count must not retain a rejected raw OCR reason"
+        );
+        items[1].width = 3;
+        let blank = [None, None, Some("数量栏没有可读数字".into())];
+        assert_eq!(
+            item_reading_error(&items, Some(&blank), UpdateMode::Auto),
+            "物品 3 的数量识别失败：数量栏没有可读数字，画面变化后自动重试"
+        );
     }
 
     #[test]
@@ -3017,6 +3912,8 @@ mod session_tests {
         session.revision = 4;
         assert!(require_version(&session, 12, 0, 4).is_err());
         session.latest = Some(CaptureState {
+            recovery: Default::default(),
+            review: None,
             session_id: 12,
             round_epoch: 0,
             revision: 4,
@@ -3279,7 +4176,7 @@ mod session_tests {
     }
 
     #[test]
-    fn corrections_expire_when_card_reading_changes() {
+    fn confirmed_finish_retires_a_pinned_card_count() {
         let mut s = Session::default();
         let shapes = [[3, 2], [3, 1], [2, 1]];
         update_card_items(
@@ -3290,21 +4187,24 @@ mod session_tests {
         );
         let mut corrected = s.items.clone();
         corrected[1].remaining_count = 1;
-        s.item_correction = Some((s.card_reading.clone(), corrected));
+        recovery::edit_cards(&mut s, &corrected);
         update_card_items(
             &mut s,
             &shapes,
             [Some(0), None, Some(1)],
             [true, false, false],
         );
-        assert!(s.confirmed);
+        assert!(s.confirmed && s.recovery.count_edited(1));
         update_card_items(
             &mut s,
             &shapes,
             [Some(0), Some(0), Some(1)],
             [true, true, false],
         );
-        assert!(s.item_correction.is_none());
+        let mut snap = changed_snapshot(&mut s, "ready", "ok");
+        snap.finish = [true, true, false];
+        s.recovery.remember(&snap, [Some(0), Some(0), Some(1)]);
+        assert!(!s.recovery.card_edits());
         assert_eq!(s.items[1].remaining_count, 0);
     }
 
@@ -3325,12 +4225,15 @@ mod session_tests {
             generation: s.capture.generation,
             round_epoch: s.round_epoch,
             samples: samples.clone(),
-            images: vec!["preview".into(); 45],
         });
         assert!(frame_requested(&s));
         let selection = freeze_cover_selection(&mut s).unwrap();
         assert!(!frame_requested(&s));
         assert_eq!(selection.images.len(), 45);
+        assert!(selection
+            .images
+            .iter()
+            .all(|image| image.starts_with("data:image/png;base64,")));
         s.cover_candidates.as_mut().unwrap().samples[3]
             .rgb
             .fill([255, 0, 0]);
@@ -3406,15 +4309,112 @@ mod session_tests {
     }
 
     #[test]
+    fn selection_keeps_grid_but_reveal_round_and_motion_invalidate_it() {
+        let hud = ocr::Hud { remaining: Some(39), round: Some("7".into()),
+            counts: [Some(2); 3], ..Default::default() };
+        assert!(same_play(&hud, &hud));
+        assert!(!same_play(&hud, &ocr::Hud { remaining: Some(38), ..hud.clone() }));
+        assert!(!same_play(&hud, &ocr::Hud { round: Some("8".into()), ..hud.clone() }));
+        assert!(!same_play(&hud, &ocr::Hud { counts: [Some(1); 3], ..hud.clone() }));
+        let grid = Rect::from([0.475, 0.309617, 0.48364, 0.449432]);
+        let mut fit = [grid.x, 0.309741, grid.width, 0.449618];
+        assert_eq!(stable_grid(grid, fit, (1284, 767)), grid.array());
+        fit[3] += 1. / 767.;
+        assert_eq!(stable_grid(grid, fit, (1284, 767)), fit);
+    }
+
+    #[test]
+    fn badge_reuse_requires_the_same_round_art_and_other_slots_after_resize() {
+        let frame = image::load_from_memory(include_bytes!("../tests/fixtures/vision-initial.png"))
+            .unwrap().to_rgba8();
+        let mut s = Session::default();
+        let hud = ocr::Hud { round: Some("7".into()), remaining: Some(44), ..Default::default() };
+        observe_round(&mut s, hud.round.clone());
+        s.remaining = Some(45);
+        let board = s.recognizer.lock().unwrap().analyze(&frame, None, Some(45));
+        assert!(board.present && board.reference_ready == [true; 3]);
+        remember_badges(&mut s, &board, &hud, frame.dimensions());
+        let mut missing = board.clone();
+        missing.shapes[2] = [0, 0];
+        let resized = (3840, 2160);
+        let read = |s: &Session, raw: &vision::Analysis, size| {
+            let mut observation = raw.clone();
+            reuse_round_badge(s, &mut observation, &hud, size);
+            observation.shapes[2]
+        };
+        assert_eq!(read(&s, &missing, frame.dimensions()), [0, 0]);
+        assert_eq!(read(&s, &missing, resized), board.shapes[2]);
+        let mut changed = missing.clone();
+        changed.shapes[0] = [1, 2];
+        assert_eq!(read(&s, &changed, resized), [0, 0]);
+        changed = missing.clone();
+        changed.card_fingerprints[2] = None;
+        assert_eq!(read(&s, &changed, resized), [0, 0]);
+        let mut measured = missing.clone();
+        measured.shapes[2] = [1, 1];
+        assert_eq!(read(&s, &measured, resized), [1, 1]);
+        observe_round(&mut s, Some("8".into()));
+        assert_eq!(read(&s, &missing, resized), [0, 0]);
+        observe_round(&mut s, Some("8".into()));
+        assert!(s.round_badges.is_none());
+    }
+
+    #[test]
+    fn review_reserves_each_violet_box_once_without_changing_the_observation() {
+        let mut s = Session::default();
+        let mut snap = changed_snapshot(&mut s, "waiting_item", "模型预览");
+        snap.board = Some(Rect::from([0.47, 0.26, 0.48, 0.48]));
+        snap.items = vec![ItemSpec { width: 2, height: 2, remaining_count: 1 }; 3];
+        let mut cells = vec!["unknown"; 45];
+        cells[0] = "fragment";
+        cells[4] = "fragment";
+        cells[20] = "blocked";
+        let pred = serde_json::json!({
+            "cells":cells,"reason":"blocked","placements":[],
+            "preview":{"unread":[20],"rejected":[4],"placed":[[0,0,0,2,2]],"tentative":[[1,4,0,2,2],[1,4,0,2,2]]}
+        });
+        snap.review = BoardReview::from_model(&pred, &snap.items, Some(42));
+        let (projected, inventory) = snap.projection().unwrap();
+        assert_eq!(projected[0], "completed");
+        for i in [4, 5, 13, 14] { assert_eq!(projected[i], "completed"); }
+        assert_eq!(projected[20], "unknown");
+        assert_eq!(inventory[0].remaining_count, 0);
+        assert_eq!(inventory[1].remaining_count, 0);
+        assert_eq!(snap.items[1].remaining_count, 1);
+        assert_eq!(snap.review.as_ref().unwrap().cells[5], "unknown");
+        assert!(snap.provisional());
+        assert!(!ml_shadow::needs_fallback(snap.review.as_ref()));
+        s.latest = Some(snap.clone());
+        let shown = overlay_payload(&s).unwrap();
+        assert!(shown.probabilities.is_empty());
+        assert_eq!(shown.inferred_placements.len(), 2);
+        let review = shown.review.unwrap();
+        assert_eq!(review.tentative[0].x, 4);
+        assert_eq!(review.unread, [20]);
+        assert_eq!(review.rejected, [4]);
+        snap.review = BoardReview::from_model(&pred, &snap.items, Some(41));
+        assert!(!snap.can_solve());
+        assert!(ml_shadow::needs_fallback(snap.review.as_ref()));
+        assert!(ml_shadow::needs_fallback(None));
+        s.latest = Some(snap);
+        assert!(overlay_payload(&s).is_some());
+        clear_round(&mut s);
+        assert!(overlay_payload(&s).is_none());
+    }
+
+    #[test]
     fn round_reset_needs_two_reads_and_clears_round_scoped_state() {
         let mut s = Session::default();
         observe_round(&mut s, Some("1".into()));
-        s.item_correction = Some(("old".into(), unread_items()));
+        let mut corrected = s.items.clone();
+        corrected[0].remaining_count = 1;
+        recovery::edit_cards(&mut s, &corrected);
+        assert!(s.recovery.card_edits());
         observe_round(&mut s, Some("2".into()));
         assert_eq!(s.round_epoch, 0);
         observe_round(&mut s, Some("2".into()));
         assert_eq!(s.round_epoch, 1);
-        assert!(s.item_correction.is_none() && s.latest.is_none());
+        assert!(!s.recovery.card_edits() && s.latest.is_none());
         observe_round(&mut s, Some("2".into()));
         assert_eq!(s.round_epoch, 1);
         s.seen_opened = true;
@@ -3426,65 +4426,190 @@ mod session_tests {
         }
         assert_eq!(s.round_epoch, 2);
     }
+
+    #[test]
+    fn inconsistent_finish_and_missing_count_suspend_until_two_matching_frames() {
+        let frame = image::open("tests/fixtures/vision-phones-completed.png")
+            .unwrap()
+            .into_rgba8();
+        let mut s = Session::default();
+        let ok = ocr::Hud {
+            remaining: Some(13),
+            round: Some("1".into()),
+            counts: [Some(0), Some(1), Some(1)],
+            ..Default::default()
+        };
+        let board = s.recognizer.lock().unwrap().analyze_completed_snapshot(
+            &frame,
+            None,
+            ok.remaining,
+            ok.counts,
+        );
+        assert!(board.present && board.finish[0]);
+        let observe = |s: &mut Session, hud: &ocr::Hud| {
+            update_card_items(s, &board.shapes, hud.counts, board.finish);
+            assess_observation(s, &board, hud, &[], true, None, frame.dimensions(), now_ms()).0
+        };
+        let mut conflict = ok.clone();
+        conflict.counts[0] = Some(1);
+        s.profile.update_mode = UpdateMode::Auto;
+        assert_eq!(observe(&mut s, &conflict), "uncertain");
+        assert_eq!(observe(&mut s, &conflict), "uncertain");
+        assert_eq!(observe(&mut s, &ok), "searching");
+        assert_eq!(observe(&mut s, &ok), "ready");
+        s.profile.update_mode = UpdateMode::Manual;
+        begin_manual_refresh(&mut s, now_ms()).unwrap();
+        let mut missing = ok.clone();
+        missing.counts[1] = None;
+        assert_eq!(observe(&mut s, &missing), "uncertain");
+        assert!(s.refresh_deadline_ms.is_some());
+        missing.counts = [None, Some(1), Some(1)]; // actual Finish is sufficient
+        assert_eq!(observe(&mut s, &missing), "searching");
+        assert_eq!(observe(&mut s, &missing), "ready");
+        assert!(s.refresh_deadline_ms.is_none());
+    }
+
+    #[test]
+    fn auto_skip_cannot_confirm_itself_or_outlive_an_edit_or_pending_round() {
+        let (mut session, _) = connected_capture();
+        session.profile.update_mode = UpdateMode::Auto;
+        let mut snap = changed_snapshot(&mut session, "ready", "棋盘已同步");
+        for _ in 0..2 {
+            session.geometry.observe_frame(1280, 720);
+            session
+                .geometry
+                .observe_content(Some([0., 0., 1280., 720.]));
+        }
+        session.pending_frames = 1;
+        assert!(!stable_inputs(&session, &snap, "observation"));
+        session.pending_frames = 2;
+        assert!(stable_inputs(&session, &snap, "observation"));
+        session.pending_round = Some("8".to_owned());
+        assert!(!stable_inputs(&session, &snap, "observation"));
+        session.pending_round = None;
+        snap.status = "searching".into();
+        assert!(!stable_inputs(&session, &snap, "observation"));
+        session.checking_pixels = true;
+        invalidate(&mut session);
+        assert!(!session.checking_pixels && session.pending_frames == 0);
+    }
+}
+
+fn inspect_frame(path: &str, inspection: &mut Session, reader: &mut ocr::Reader) {
+    let img = image::open(path).expect("image").into_rgba8();
+    let started = Instant::now();
+    // Inspect the same measured board and tray as the live reader. This CLI
+    // supplies raw observations to the offline model, not a model prediction.
+    let layout = inspection.recognizer.lock().unwrap()
+        .locate_with_readers(&img, ocr::printed_remaining, ocr::paired_fraction);
+    let content = layout.map(|r| r.board);
+    let cards = layout.map(|r| r.cards);
+    let located = Instant::now();
+    let hud = layout.map(|r| reader.read_layout(&img, r, None)).unwrap_or_default();
+    let timer = Instant::now();
+    observe_round(inspection, hud.round.clone());
+    let recognizer = Arc::clone(&inspection.recognizer);
+    let mut recognizer = recognizer.lock().unwrap();
+    let mut a = if let Some(r) = layout {
+        recognizer.analyze_layout(&img, r, None, hud.remaining, hud.counts, None)
+    } else {
+        recognizer.missing_content()
+    };
+    let measured_badges = a.shapes.iter().all(|sh| !sh.contains(&0));
+    reuse_round_badge(inspection, &mut a, &hud, img.dimensions());
+    update_card_items(inspection, &a.shapes, hud.counts, a.finish);
+    let partial_counts = std::array::from_fn(|i| {
+        inspection
+            .items
+            .get(i)
+            .and_then(|item| u32::try_from(item.remaining_count).ok())
+    });
+    let observed = Instant::now();
+    let partial = recognizer.resolve_partial(&img, &a, cards, partial_counts);
+    let placements: Vec<InferredPlacement> = partial
+        .placements
+        .iter()
+        .map(|p| InferredPlacement {
+            item_index: p.item_index,
+            x: p.x,
+            y: p.y,
+            width: p.width,
+            height: p.height,
+        })
+        .collect();
+    let projection = partial
+        .complete
+        .then(|| project_partial_board(&a.cells, &inspection.items, &placements))
+        .flatten();
+    let status = if observe_full_cover(inspection, full_cover_observed(&a, hud.remaining)) {
+        "searching"
+    } else if hud.error.is_some() {
+        "error"
+    } else {
+        assess_observation(inspection, &a, &hud, &placements, projection.is_some(), None, img.dimensions(), now_ms()).0
+    };
+    if status == "ready" && measured_badges {
+        remember_badges(inspection, &a, &hud, img.dimensions());
+    }
+    let completed = Instant::now();
+    let ms = |a: Instant, b: Instant| b.duration_since(a).as_secs_f64() * 1000.;
+    let timings = serde_json::json!({
+        "locate":ms(started, located), "hud":ms(located, timer),
+        "board":ms(timer, observed), "partial_and_validation":ms(observed, completed),
+        "total":ms(started, completed)
+    });
+    println!(
+        "{}",
+        serde_json::json!({"status":status,"confirmed":inspection.confirmed,"items":inspection.items,
+            "frame_size":img.dimensions(),"content_rect_px":content,"remaining":hud.remaining,
+            "card_canvas":cards,"verify_remaining":hud.remaining_ocr,
+            "round":hud.round,"counts":hud.counts,"count_errors":hud.count_errors,
+            "ocr_error":hud.error,"round_error":hud.round_error,"ocr_calls":hud.ocr_calls,
+            "board":a.board,"cells":a.cells,"shapes":a.shapes,"present":a.present,"message":a.message,
+            "completed_objects":a.completed_objects,"candidate_constraints":a.candidate_constraints,
+            "reference_ready":a.reference_ready,"card_fingerprints":a.card_fingerprints,"finish":a.finish,
+            "timings_ms":timings,"analysis_ms":completed.duration_since(timer).as_millis(),
+            "reused_covers":recognizer.reused_covers,
+            "partial_placements":placements,"partial_complete":partial.complete,"partial_message":partial.message,
+            "solver_projection":projection.map(|(cells,items)|serde_json::json!({"cells":cells,"items":items,"candidate_constraints":[]}))})
+    );
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some("--inspect-image") {
+    if matches!(args.get(1).map(String::as_str), Some("--inspect-image" | "--inspect-sequence")) {
+        if args.len() < 3 {
+            eprintln!("{} requires at least one image path", args[1]);
+            std::process::exit(2);
+        }
+        let paths = if args[1] == "--inspect-image" { &args[2..3] } else { &args[2..] };
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(
-                None,
-                windows::Win32::System::Com::COINIT_MULTITHREADED,
+                None, windows::Win32::System::Com::COINIT_MULTITHREADED,
             );
-        };
-        let img = image::open(&args[2]).expect("image").to_rgba8();
-        let content = vision::locate_content(&img);
-        let hud = content
-            .map(|r| ocr::read_in_content(&img, r))
-            .unwrap_or_default();
-        let timer = Instant::now();
-        let mut recognizer = vision::Recognizer::new();
-        let a = if let Some(r) = content {
-            recognizer.analyze_completed_in_content(&img, r, None, hud.remaining, hud.counts)
-        } else {
-            recognizer.analyze_completed_snapshot(&img, None, hud.remaining, hud.counts)
-        };
+        }
         let mut inspection = Session::default();
-        update_card_items(&mut inspection, &a.shapes, hud.counts, a.finish);
-        let partial_counts = std::array::from_fn(|i| {
-            inspection
-                .items
-                .get(i)
-                .and_then(|item| u32::try_from(item.remaining_count).ok())
-        });
-        let partial = recognizer.resolve_partial(&img, &a, content, partial_counts);
-        let placements: Vec<InferredPlacement> = partial
-            .placements
-            .iter()
-            .map(|p| InferredPlacement {
-                item_index: p.item_index,
-                x: p.x,
-                y: p.y,
-                width: p.width,
-                height: p.height,
-            })
-            .collect();
-        let projection = partial
-            .complete
-            .then(|| project_partial_board(&a.cells, &inspection.items, &placements))
-            .flatten();
-        println!(
-            "{}",
-            serde_json::json!({"frame_size":img.dimensions(),"content_rect_px":content,"remaining":hud.remaining,"round":hud.round,"counts":hud.counts,"count_errors":hud.count_errors,"ocr_error":hud.error,"board":a.board,"cells":a.cells,"shapes":a.shapes,"present":a.present,"message":a.message,"completed_objects":a.completed_objects,"candidate_constraints":a.candidate_constraints,"reference_ready":a.reference_ready,"card_fingerprints":a.card_fingerprints,"finish":a.finish,"analysis_ms":timer.elapsed().as_millis(),"partial_placements":placements,"partial_complete":partial.complete,"partial_message":partial.message,"solver_projection":projection.map(|(cells,items)|serde_json::json!({"cells":cells,"items":items,"candidate_constraints":[]}))})
-        );
+        inspection.profile.update_mode = UpdateMode::Auto;
+        let mut reader = ocr::Reader::default();
+        for path in paths {
+            inspect_frame(path, &mut inspection, &mut reader);
+        }
         return;
     }
     let state = AppState::default();
     *state.resume_frame.lock().unwrap() = args.iter().position(|arg| arg == "--resume-frame")
         .and_then(|index| args.get(index + 1)).map(std::path::PathBuf::from);
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
+        .register_uri_scheme_protocol("ba-preview", preview::serve);
+    // WebView2 can invoke ml_status while Tauri is still creating the other
+    // windows, before setup runs. Register the loading state ahead of them.
+    let builder = builder.manage(ml_shadow::Shadow::new());
+    builder
         .manage(state)
         .invoke_handler(tauri::generate_handler![
+            ml_shadow::ml_status,
+            ml_shadow::set_gpu_acceleration,
+            launch_target::take_launch_target,
             list_windows,
             start_capture,
             stop_capture,
@@ -3496,7 +4621,9 @@ fn main() {
             solver_started,
             calibrate,
             confirm_items,
-            correct_cell,
+            recovery::recovery_action,
+            ml_shadow::model_startup_status,
+            ml_shadow::restart_model,
             reset_round,
             get_cover_reference,
             begin_cover_selection,
@@ -3508,20 +4635,28 @@ fn main() {
             solver_failed
         ])
         .setup(|app| {
+            if app.config().identifier != "local.ba.treasure.overlay" {
+                return Err("模型版本与配置目录不匹配，请通过模型打包脚本重新构建".into());
+            }
+            app.state::<ml_shadow::Shadow>().start(app.handle());
             let overlay = app.get_webview_window("overlay").unwrap();
             overlay.set_ignore_cursor_events(true)?;
             for label in ["overlay", "refresh"] {
                 let window = app.get_webview_window(label).unwrap();
-                window.set_content_protected(true)?;
+                window.set_content_protected(label == "refresh")?;
                 window.set_focusable(false)?;
                 unsafe {
                     let hwnd = HWND(window.hwnd()?.0);
                     let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                    SetWindowLongPtrW(
-                        hwnd,
-                        GWL_EXSTYLE,
-                        ex | WS_EX_NOACTIVATE.0 as isize | WS_EX_TOOLWINDOW.0 as isize,
-                    );
+                    // libobs skips tool windows even when capture protection is off.
+                    let flags = ex | WS_EX_NOACTIVATE.0 as isize;
+                    let tool = WS_EX_TOOLWINDOW.0 as isize;
+                    if label == "overlay" {
+                        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, flags & !(tool | WS_EX_APPWINDOW.0 as isize));
+                        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    } else {
+                        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, flags | tool);
+                    }
                 }
             }
             let handle = app.handle().clone();
@@ -3531,6 +4666,7 @@ fn main() {
                 if state.quitting.load(Ordering::Relaxed) {
                     break;
                 }
+                handle.state::<ml_shadow::Shadow>().monitor(&handle);
                 let update = {
                     let mut s = state.session.lock().unwrap();
                     let hwnd = s.hwnd;
@@ -3557,8 +4693,10 @@ fn main() {
                     } else if let Some(snap) = missing_frame_snapshot(&mut s, now_ms()) {
                         Some(snap)
                     } else if (!foreground(s.hwnd)
-                        || now_ms().saturating_sub(s.last_frame_ms) > 2500)
-                        && s.latest.as_ref().is_some_and(|c| c.status == "ready")
+                        || now_ms().saturating_sub(s.last_frame_ms) > FRAME_STALE_MS)
+                        && s.refresh_deadline_ms.is_none()
+                        && s.latest.as_ref().is_some_and(|c| c.status == "ready" ||
+                            (c.status != "away" && c.review.is_some()))
                     {
                         invalidate(&mut s);
                         let revision = s.revision;
@@ -3573,27 +4711,28 @@ fn main() {
                     }
                 };
                 if let Some(c) = update {
-                    record_capture_diagnostics(
-                        &handle,
-                        &state.session.lock().unwrap(),
-                        &c,
-                        "window",
-                    );
                     let _ = handle.emit_to("main", "capture-state", c);
                 }
                 schedule_capture_rebuild(&handle);
+                manual_frame::sample_if_idle(&handle);
                 refresh_overlay(&handle);
             });
             Ok(())
         })
         .on_window_event(|w, e| {
             if w.label() == "main" && matches!(e, tauri::WindowEvent::CloseRequested { .. }) {
-                w.app_handle()
-                    .state::<AppState>()
-                    .quitting
-                    .store(true, Ordering::Relaxed);
+                if let tauri::WindowEvent::CloseRequested { api, .. } = e {
+                    api.prevent_close();
+                }
+                if w.app_handle().state::<AppState>().quitting.swap(true, Ordering::Relaxed) {
+                    return;
+                }
                 end_capture(w.app_handle());
-                w.app_handle().exit(0);
+                let handle = w.app_handle().clone();
+                std::thread::spawn(move || {
+                    handle.state::<ml_shadow::Shadow>().finish();
+                    handle.exit(0);
+                });
             }
         })
         .run(tauri::generate_context!())
