@@ -51,4 +51,7 @@ jobs:
       - name: Compile native suite (full execution requires desktop OCR)
         run: cargo test --release --locked --manifest-path src-tauri/Cargo.toml --no-run
       - name: Check overlay alignment, capture changes, device selection and corrections
-        run: cargo test --release --locked --manifest-path src-tauri/Cargo.toml --features custom-protocol --bin ba-treasure-overlay -- recovery::tests vision::activity::tests obs_capture::tests frame_evidence:: ml_shadow::acceleration::tests
+        run: >-
+          cargo test --release --locked --manifest-path src-tauri/Cargo.toml
+          --features custom-protocol --bin ba-treasure-overlay --
+          recovery::tests vision::activity::tests obs_capture::tests frame_evidence:: ml_shadow::acceleration::tests
